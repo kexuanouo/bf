@@ -1,357 +1,1547 @@
--- ============================================================
--- 龍炮 m1 獨立版（從 人擠人.lua 抽出）
--- 開關：主開關 / 打玩家 / 打怪物
--- 執行後左上角出現小視窗，點整列切換開關，拖標題列可移動
--- ============================================================
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local UserInputService = game:GetService("UserInputService")
+--[[
+    Dragonstorm Standalone Controller
+    Extracted from Quantum Onyx (quantum_readable.lua)
+    Self-contained Luau script + standalone ScreenGui (no external HttpGet dependencies)
+
+    Features:
+      - Auto Attack Gun (Toggle)
+      - Attack Delay (Slider 0.01s - 1.00s, controls real firing interval)
+      - Dragonstorm Mode (Spread Damage / Single Damage)
+      - Gun Shoot Amount (Slider 1 - 10 shots per cycle)
+      - Attack mobs (Toggle)
+      - Attack players (Toggle)
+      - Attack SeaBeasts / Boats (Toggle)
+        SeaBeasts targeted via workspace.SeaBeasts; every SeaBeast part
+        (RootPart / seabeast / hair) receives ShootGunEvent packets.
+]]
+
+local clonerefFn = cloneref or function(obj)
+    return obj
+end
+local getgenvFn = getgenv or function()
+    return _G
+end
+local getupvalueFn = getupvalue or (debug and debug.getupvalue)
+local getupvaluesFn = getupvalues or (debug and debug.getupvalues)
+local setupvalueFn = setupvalue or (debug and debug.setupvalue)
+
+local env = getgenvFn()
+if env.DragonstormStandalone and type(env.DragonstormStandalone.Destroy) == "function" then
+    pcall(env.DragonstormStandalone.Destroy)
+end
+
+local Players = clonerefFn(game:GetService("Players"))
+local Workspace = clonerefFn(game:GetService("Workspace"))
+local ReplicatedStorage = clonerefFn(game:GetService("ReplicatedStorage"))
+local RunService = clonerefFn(game:GetService("RunService"))
+local UserInputService = clonerefFn(game:GetService("UserInputService"))
+local TweenService = clonerefFn(game:GetService("TweenService"))
+
 local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    LocalPlayer = Players.LocalPlayer
+end
 
--- 開關狀態（獨立命名，不跟 人擠人.lua 的 _G.G_* 互相干擾）
-_G.DGM_Main    = _G.DGM_Main or false          -- 主開關：沒開就完全不開火
-_G.DGM_Players = _G.DGM_Players ~= false       -- 打玩家（預設開）
-_G.DGM_Mobs    = _G.DGM_Mobs ~= false          -- 打怪物（預設開）
-_G.DGM_Interval = _G.DGM_Interval or 0.085     -- 射速間隔（秒），範圍 0~1，0 最快
+repeat
+    task.wait()
+until game:IsLoaded() and LocalPlayer:FindFirstChild("DataLoaded")
 
--- ============================================================
--- UI
--- ============================================================
-local function buildUI()
-    local parent
-    pcall(function()
-        parent = (gethui and gethui()) or game:GetService("CoreGui")
-    end)
-    if not parent then
-        parent = LocalPlayer:WaitForChild("PlayerGui")
+local connections = {}
+local running = true
+
+local function trackConnection(conn)
+    table.insert(connections, conn)
+    return conn
+end
+
+local Character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+local HumanoidRootPart = Character and Character:FindFirstChild("HumanoidRootPart") or Character:WaitForChild("HumanoidRootPart", 10)
+
+trackConnection(LocalPlayer.CharacterAdded:Connect(function(newChar)
+    if not newChar then
+        return
+    end
+    Character = newChar
+    HumanoidRootPart = newChar:WaitForChild("HumanoidRootPart", 10)
+end))
+
+local EnemiesFolder = Workspace:FindFirstChild("Enemies") or Workspace:WaitForChild("Enemies", 10)
+local BoatsFolder = Workspace:FindFirstChild("Boats") or Workspace:WaitForChild("Boats", 10)
+
+-- 海獸：SeaBeasts 資料夾可能在海獸生成時才出現，所以每次動態查找
+-- 結構（實測）：
+--   SeaBeasts > SeaBeast1
+--       ├─ Health      (血量 Value)
+--       ├─ RootPart    (本體/判定用根部件)
+--       ├─ seabeast    (身體 MeshPart)
+--       └─ hair        (毛髮 MeshPart)
+local function getSeaBeastsFolder()
+    return Workspace:FindFirstChild("SeaBeasts")
+end
+
+local function isSeaBeastModel(model)
+    local folder = getSeaBeastsFolder()
+    return folder ~= nil and model ~= nil and model.Parent == folder
+end
+
+-- 回傳海獸所有可作為射擊目標的部件（RootPart 優先）
+local function getSeaBeastHitParts(beast)
+    local parts = {}
+    local function add(part)
+        if part and typeof(part) == "Instance" and part:IsA("BasePart") and not table.find(parts, part) then
+            table.insert(parts, part)
+        end
     end
 
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "DragonGunM1UI"
-    gui.ResetOnSpawn = false
-    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    gui.Parent = parent
+    add(beast:FindFirstChild("RootPart"))
+    add(beast:FindFirstChild("seabeast"))
+    add(beast:FindFirstChild("hair"))
 
-    local win = Instance.new("Frame")
-    win.Name = "Window"
-    win.Size = UDim2.fromOffset(230, 200)
-    win.Position = UDim2.new(0, 40, 0, 40)
-    win.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
-    win.BorderSizePixel = 0
-    win.Active = true
-    win.ClipsDescendants = true
-    win.Parent = gui
+    if #parts == 0 then
+        add(beast.PrimaryPart)
+        add(beast:FindFirstChildWhichIsA("MeshPart"))
+        add(beast:FindFirstChildWhichIsA("BasePart"))
+    end
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 10)
-    corner.Parent = win
+    return parts
+end
 
-    local stroke = Instance.new("UIStroke")
-    stroke.Color = Color3.fromRGB(60, 60, 72)
-    stroke.Thickness = 1
-    stroke.Parent = win
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local ModulesFolder = ReplicatedStorage:WaitForChild("Modules")
+local NetFolder = ModulesFolder:WaitForChild("Net")
 
-    -- 標題列
-    local title = Instance.new("Frame")
-    title.Name = "TitleBar"
-    title.Size = UDim2.new(1, 0, 0, 34)
-    title.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
-    title.BorderSizePixel = 0
-    title.Parent = win
+local NetModule = nil
+pcall(function()
+    NetModule = require(ModulesFolder:WaitForChild("Net"))
+end)
 
-    local titleText = Instance.new("TextLabel")
-    titleText.Size = UDim2.new(1, -16, 1, 0)
-    titleText.Position = UDim2.new(0, 12, 0, 0)
-    titleText.BackgroundTransparency = 1
-    titleText.Font = Enum.Font.SourceSansBold
-    titleText.TextSize = 15
-    titleText.TextColor3 = Color3.fromRGB(235, 235, 240)
-    titleText.TextXAlignment = Enum.TextXAlignment.Left
-    titleText.Text = "龍炮 m1"
-    titleText.Parent = title
+local CombatUtil = nil
+pcall(function()
+    CombatUtil = require(ModulesFolder:WaitForChild("CombatUtil"))
+end)
 
-    -- 拖曳
+local CombatController = nil
+pcall(function()
+    CombatController = require(ReplicatedStorage:WaitForChild("Controllers"):WaitForChild("CombatController"))
+end)
+
+local GunValidator = Remotes:FindFirstChild("Validator2") or Remotes:WaitForChild("Validator2", 10)
+local ShootGunRemote = NetFolder:FindFirstChild("RE/ShootGunEvent")
+if not ShootGunRemote and NetModule then
+    pcall(function()
+        ShootGunRemote = NetModule:RemoteEvent("ShootGunEvent")
+    end)
+end
+
+-- User-configurable settings (matching Quantum Onyx defaults)
+local Settings = {
+    AutoAttackGun = true,
+    AttackDelay = 0.08, -- 0.01..1.00 seconds between attack cycles
+    DragonstormMode = "Spread Damage", -- "Spread Damage" | "Single Damage"
+    ShootAmount = 1, -- 1..10
+    attackmobs = true,
+    attackplayers = true,
+    AttackSeaBeasts = true,
+}
+
+local AttackState = {
+    GunDebounce = 0,
+    LastAttack = 0,
+    CurrentTarget = nil,
+    Hits = {},
+    GunIndices = nil,
+    ShootController = nil,
+    OverheatData = {
+        Dragonstorm = {
+            MaxOverheat = 3,
+            Cooldown = 0.04,
+            TotalOverheat = 0,
+            Distance = 650,
+            Shooting = false,
+        },
+    },
+    ShootStyles = {
+        ["Skull Guitar"] = "TAP",
+        ["Soul Guitar"] = "TAP",
+        Bazooka = "Position",
+        Cannon = "Position",
+        Dragonstorm = "Overheat",
+    },
+    CombatUtils = CombatUtil,
+    CombatController = CombatController,
+    GunValidator = GunValidator,
+    ShootGun = ShootGunRemote,
+}
+
+local StatusInfo = {
+    State = "Idle",
+    ToolName = "None",
+    TargetCount = 0,
+}
+
+local function getCharacterRoot(char)
+    local c = char or LocalPlayer.Character or Character
+    if not c then
+        return nil, nil
+    end
+    local root = c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart or HumanoidRootPart
+    return c, root
+end
+
+local function isTargetReady(model)
+    if not model or not model.Parent or not model:IsDescendantOf(Workspace) then
+        return false
+    end
+    if model:FindFirstChild("Ignored") then
+        return false
+    end
+
+    local isBoat = (BoatsFolder and model.Parent == BoatsFolder)
+        or model:GetAttribute("IsBoat")
+        or model.Name:find("Brigade")
+        or model.Name:find("Boat")
+        or model.Name:find("Ship")
+
+    if isBoat then
+        local health = model:FindFirstChild("Health")
+        if health then
+            if (health:IsA("ValueBase") or type(health.Value) == "number") and health.Value <= 0 then
+                return false
+            end
+        end
+
+        local hum = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChild("Humanoid")
+        if hum then
+            if hum:IsA("Humanoid") and hum.Health <= 0 then
+                return false
+            elseif hum:IsA("ValueBase") and hum.Value <= 0 then
+                return false
+            end
+        end
+
+        if model:GetAttribute("Dead") == true or model:GetAttribute("Sunk") == true then
+            return false
+        end
+
+        local part = model:FindFirstChild("Engine") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+        if not part or part.Position.Y < -15 then
+            return false
+        end
+
+        return true
+    elseif isSeaBeastModel(model) then
+        local health = model:FindFirstChild("Health")
+        local alive = true
+        if health then
+            local okH, hv = pcall(function()
+                return health.Value
+            end)
+            if okH and type(hv) == "number" then
+                alive = hv > 0
+            end
+        end
+        return alive and #getSeaBeastHitParts(model) > 0
+    else
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+        return hum ~= nil and hum.Health > 0 and root ~= nil
+    end
+end
+
+local function shouldAttackPlayer(player)
+    if not player or player == LocalPlayer then
+        return false
+    end
+
+    if player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team and tostring(player.Team) == "Marines" then
+        return false
+    end
+
+    if player:HasTag("Ally" .. LocalPlayer.Name) or LocalPlayer:HasTag("Ally" .. player.Name) then
+        return false
+    end
+
+    return true
+end
+
+local function getGunValidatorArgs()
+    if not getupvalueFn or not getupvaluesFn or not setupvalueFn then
+        return 0, 0
+    end
+
+    local shootController = AttackState.ShootController
+    if not shootController and AttackState.CombatController and AttackState.CombatController.Attack then
+        pcall(function()
+            shootController = getupvalueFn(AttackState.CombatController.Attack, 9)
+            AttackState.ShootController = shootController
+        end)
+    end
+
+    if not shootController then
+        return 0, 0
+    end
+
+    if not AttackState.GunIndices then
+        local upvals = getupvaluesFn(shootController)
+        local idxA, idxB, idxMod
+        for i = 1, #upvals do
+            local val = upvals[i]
+            if val == 798405 then
+                idxA = i
+            elseif val == 727595 then
+                idxB = i
+            elseif val == 1099511627776 then
+                idxMod = i
+            end
+        end
+
+        if idxA and idxB and idxMod then
+            AttackState.GunIndices = {
+                idxA - 1,
+                idxA,
+                idxA + 1,
+                idxB,
+                idxB + 1,
+                idxMod,
+                idxMod + 1,
+            }
+        else
+            AttackState.GunIndices = { 12, 13, 14, 15, 16, 17, 18 }
+        end
+    end
+
+    local idx = AttackState.GunIndices
+    local v1 = getupvalueFn(shootController, idx[1])
+    local v2 = getupvalueFn(shootController, idx[2])
+    local v3 = getupvalueFn(shootController, idx[3])
+    local v4 = getupvalueFn(shootController, idx[4])
+    local v5 = getupvalueFn(shootController, idx[5])
+    local v6 = getupvalueFn(shootController, idx[6])
+    local v7 = getupvalueFn(shootController, idx[7])
+
+    if type(v1) ~= "number"
+        or type(v2) ~= "number"
+        or type(v3) ~= "number"
+        or type(v4) ~= "number"
+        or type(v5) ~= "number"
+        or type(v6) ~= "number"
+    then
+        return 0, 0
+    end
+
+    local combined = ((v3 * v2 + v1 * v4) % v5 * v5 + v1 * v2) % v6
+    local nextV3 = math.floor(combined / v5)
+    local nextCount = (v7 or 0) + 1
+
+    setupvalueFn(shootController, idx[1], combined - nextV3 * v5)
+    setupvalueFn(shootController, idx[3], nextV3)
+    setupvalueFn(shootController, idx[7], nextCount)
+
+    return math.floor(combined / v6 * 16777215), nextCount
+end
+
+local function fireGunValidator()
+    if not AttackState.GunValidator then
+        return
+    end
+    pcall(function()
+        local token, count = getGunValidatorArgs()
+        if token and count and token ~= 0 then
+            AttackState.GunValidator:FireServer(token, count)
+        end
+    end)
+end
+
+local function resolveTargetPart(target)
+    if not target or typeof(target) ~= "Instance" or not target:IsDescendantOf(Workspace) then
+        return nil
+    end
+    if target:IsA("BasePart") then
+        return target
+    end
+    if isSeaBeastModel(target) then
+        local parts = getSeaBeastHitParts(target)
+        if parts[1] then
+            return parts[1]
+        end
+    end
+    return target:FindFirstChild("HumanoidRootPart")
+        or (target:IsA("Model") and target.PrimaryPart)
+        or target:FindFirstChildWhichIsA("BasePart")
+end
+
+local function collectGunHits(range, includeSeaBeastsAndBoats)
+    AttackState.Hits = {}
+    local maxRange = range or 200
+    local char, root = getCharacterRoot()
+    if not root then
+        return
+    end
+
+    local playerPos = root.Position
+    local charactersFolder = Workspace:FindFirstChild("Characters")
+    local candidates = {}
+
+    if Settings.attackmobs and EnemiesFolder then
+        for _, enemy in ipairs(EnemiesFolder:GetChildren()) do
+            if enemy ~= char and not enemy:GetAttribute("IsBoat") then
+                local part = enemy.PrimaryPart or enemy:FindFirstChild("HumanoidRootPart")
+                if part then
+                    local dist = (playerPos - part.Position).Magnitude
+                    if dist <= maxRange and isTargetReady(enemy) then
+                        local plr = Players:GetPlayerFromCharacter(enemy)
+                        local allowed = (enemy.Parent ~= charactersFolder) or (plr ~= nil and shouldAttackPlayer(plr))
+                        if allowed then
+                            table.insert(candidates, { enemy, part, dist })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if Settings.attackplayers and not LocalPlayer:GetAttribute("PvpDisabled") and charactersFolder then
+        for _, targetChar in ipairs(charactersFolder:GetChildren()) do
+            if targetChar ~= char then
+                local part = targetChar:FindFirstChild("HumanoidRootPart") or targetChar.PrimaryPart
+                if part then
+                    local dist = (playerPos - part.Position).Magnitude
+                    if dist <= maxRange and isTargetReady(targetChar) then
+                        local plr = Players:GetPlayerFromCharacter(targetChar)
+                        if not plr or shouldAttackPlayer(plr) then
+                            table.insert(candidates, { targetChar, part, dist })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if includeSeaBeastsAndBoats and Settings.AttackSeaBeasts then
+        local seaBeastsFolder = getSeaBeastsFolder()
+        if seaBeastsFolder then
+            for _, beast in ipairs(seaBeastsFolder:GetChildren()) do
+                if isTargetReady(beast) then
+                    -- 海獸：RootPart / seabeast / hair 全部列為目標，每個部件都會送封包
+                    for _, part in ipairs(getSeaBeastHitParts(beast)) do
+                        local dist = (playerPos - part.Position).Magnitude
+                        if dist <= maxRange then
+                            table.insert(candidates, { beast, part, dist })
+                        end
+                    end
+                end
+            end
+        end
+
+        if EnemiesFolder then
+            for _, boat in ipairs(EnemiesFolder:GetChildren()) do
+                if boat:GetAttribute("IsBoat") then
+                    local part = boat:FindFirstChildOfClass("MeshPart")
+                        or boat:FindFirstChildWhichIsA("BasePart")
+                        or boat.PrimaryPart
+                    if part then
+                        local dist = (playerPos - part.Position).Magnitude
+                        if dist <= maxRange and isTargetReady(boat) then
+                            table.insert(candidates, { boat, part, dist })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        -- 海獸優先，其餘依距離
+        local aSeaBeast = isSeaBeastModel(a[1])
+        local bSeaBeast = isSeaBeastModel(b[1])
+        if aSeaBeast ~= bSeaBeast then
+            return aSeaBeast
+        end
+        return a[3] < b[3]
+    end)
+
+    for _, entry in ipairs(candidates) do
+        table.insert(AttackState.Hits, { entry[1], entry[2] })
+    end
+end
+
+local function selectSingleTarget(maxRange)
+    local _, root = getCharacterRoot()
+    local playerPos = root and root.Position
+    local rangeLimit = maxRange or 500
+
+    local currentTarget = AttackState.CurrentTarget
+    if currentTarget and typeof(currentTarget) == "Instance" and currentTarget:IsDescendantOf(Workspace) then
+        local part = resolveTargetPart(currentTarget)
+        if part and part:IsDescendantOf(Workspace) then
+            local hum = currentTarget:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health > 0 then
+                if not playerPos or (playerPos - part.Position).Magnitude <= rangeLimit then
+                    AttackState.Hits = { { currentTarget, part } }
+                    return part.Position, part
+                end
+            end
+        end
+    end
+
+    local closestDistance = math.huge
+    local bestModel = nil
+    local bestPart = nil
+
+    for _, hit in ipairs(AttackState.Hits) do
+        local model = (type(hit) == "table") and hit[1] or hit
+        local part = (type(hit) == "table") and hit[2] or ((typeof(hit) == "Instance" and hit:IsA("BasePart")) and hit or nil)
+
+        if part and part:IsDescendantOf(Workspace) then
+            local dist = playerPos and (playerPos - part.Position).Magnitude or 0
+            local isHigherPriority = false
+
+            if not bestModel then
+                isHigherPriority = true
+            elseif isSeaBeastModel(model) and not isSeaBeastModel(bestModel) then
+                isHigherPriority = true
+            elseif not isSeaBeastModel(bestModel) and model:GetAttribute("IsBoat") and not bestModel:GetAttribute("IsBoat") then
+                isHigherPriority = true
+            elseif dist < closestDistance then
+                local bestIsPriority = isSeaBeastModel(bestModel) or bestModel:GetAttribute("IsBoat")
+                if not bestIsPriority then
+                    isHigherPriority = true
+                end
+            end
+
+            if isHigherPriority then
+                closestDistance = dist
+                bestModel = model
+                bestPart = part
+            end
+        end
+    end
+
+    if not bestPart then
+        return nil, nil
+    end
+
+    AttackState.Hits = { { bestModel, bestPart } }
+    return bestPart.Position, bestPart
+end
+
+local function fireOtherGun(tool, targetPos, targetPart, shootAmount)
+    if not tool then
+        return
+    end
+
+    local name = tool.Name
+    local shootType = AttackState.ShootStyles[name] or "Normal"
+    local count = math.clamp(math.floor(tonumber(shootAmount) or 1), 1, 10)
+
+    tool:SetAttribute("LocalTotalShots", (tool:GetAttribute("LocalTotalShots") or 0) + count)
+    fireGunValidator()
+
+    if shootType == "Custom" or name == "Skull Guitar" or name == "Soul Guitar" then
+        local events = ReplicatedStorage:FindFirstChild("Events")
+        local shootSoulGuitar = events and events:FindFirstChild("ShootSoulGuitar")
+        for _ = 1, count do
+            if shootSoulGuitar and shootSoulGuitar:IsA("BindableFunction") then
+                local ok = pcall(function()
+                    shootSoulGuitar:Invoke(targetPos)
+                end)
+                if not ok and AttackState.ShootGun then
+                    AttackState.ShootGun:FireServer(targetPos)
+                end
+            elseif tool:FindFirstChild("RemoteEvent") then
+                tool.RemoteEvent:FireServer("TAP", targetPos)
+            elseif AttackState.ShootGun then
+                AttackState.ShootGun:FireServer(targetPos)
+            end
+        end
+        return
+    end
+
+    if shootType == "Projectile" or name == "Cannon" or name == "Bazooka" then
+        if AttackState.ShootGun then
+            for _ = 1, count do
+                AttackState.ShootGun:FireServer(targetPos)
+            end
+        end
+        return
+    end
+
+    if shootType == "HitscanBurst" or name == "Dual Flintlock" then
+        if AttackState.ShootGun then
+            local targets = targetPart and { targetPart } or {}
+            for _ = 1, count do
+                AttackState.ShootGun:FireServer(targetPos, targets, math.random(math.floor(Workspace:GetServerTimeNow())))
+            end
+        end
+        return
+    end
+
+    if AttackState.ShootGun then
+        local targets = (type(targetPart) == "table" and targetPart) or (targetPart and { targetPart } or {})
+        for _ = 1, count do
+            AttackState.ShootGun:FireServer(targetPos, targets)
+        end
+    end
+end
+
+local function shootGun(tool)
+    local char, root = getCharacterRoot()
+    if not char or not root then
+        StatusInfo.TargetCount = 0
+        return
+    end
+
+    tool = tool or char:FindFirstChildOfClass("Tool")
+    if not tool or tool.Parent ~= char then
+        StatusInfo.TargetCount = 0
+        return
+    end
+
+    tool.Enabled = true
+    local name = tool.Name
+    StatusInfo.ToolName = name
+
+    if name == "Dragonstorm" or AttackState.ShootStyles[name] == "Overheat" then
+        tool:SetAttribute("IsReloading_Client", false)
+        tool:SetAttribute("LocalShotsLeft", 100)
+        tool:SetAttribute("LocalOverheat", 0)
+    end
+
+    if AttackState.GunDebounce > tick() then
+        return
+    end
+
+    local playerPos = root.Position
+    local shootType = AttackState.ShootStyles[name] or "Normal"
+    local shootAmount = math.clamp(math.floor(tonumber(Settings.ShootAmount) or 1), 1, 10)
+    local attackDelay = math.clamp(tonumber(Settings.AttackDelay) or 0.08, 0.01, 1.0)
+
+    if name == "Dragonstorm" or AttackState.ShootStyles[name] == "Overheat" then
+        local isSingleMode = string.find(tostring(Settings.DragonstormMode or "Spread Damage"), "Single") ~= nil
+        local configuredDist = AttackState.OverheatData[name] and AttackState.OverheatData[name].Distance or 400
+        local range = math.max(400, configuredDist)
+
+        collectGunHits(range, true)
+
+        local currentTarget = AttackState.CurrentTarget
+        if currentTarget and typeof(currentTarget) == "Instance" and currentTarget:IsDescendantOf(Workspace) then
+            local part = resolveTargetPart(currentTarget)
+            if part and (playerPos - part.Position).Magnitude <= range then
+                local alreadyPresent = false
+                for _, entry in ipairs(AttackState.Hits) do
+                    local existingPart = (type(entry) == "table") and entry[2] or entry
+                    if existingPart == part then
+                        alreadyPresent = true
+                        break
+                    end
+                end
+                if not alreadyPresent then
+                    table.insert(AttackState.Hits, 1, { currentTarget, part })
+                end
+            end
+        end
+
+        StatusInfo.TargetCount = #AttackState.Hits
+        if #AttackState.Hits == 0 then
+            StatusInfo.State = "No Targets"
+            return
+        end
+
+        AttackState.GunDebounce = tick() + math.min(0.05, attackDelay * 0.8)
+
+        if isSingleMode then
+            local targetPos, targetPart = selectSingleTarget(range)
+            if not targetPart and AttackState.Hits[1] then
+                local first = AttackState.Hits[1]
+                targetPart = (type(first) == "table") and first[2] or (typeof(first) == "Instance" and first or nil)
+                targetPos = targetPart and targetPart.Position
+            end
+
+            if not targetPart or not targetPos then
+                StatusInfo.State = "No Targets"
+                return
+            end
+
+            tool:SetAttribute("LocalTotalShots", (tool:GetAttribute("LocalTotalShots") or 0) + shootAmount)
+            fireGunValidator()
+
+            if AttackState.ShootGun then
+                for _ = 1, shootAmount do
+                    AttackState.ShootGun:FireServer(targetPos, { targetPart })
+                end
+            end
+            StatusInfo.State = "Firing (Single)"
+            return
+        else
+            local spreadTargets = {}
+            local seenParts = {}
+
+            if currentTarget and typeof(currentTarget) == "Instance" and currentTarget:IsDescendantOf(Workspace) then
+                local part = resolveTargetPart(currentTarget)
+                if part and (playerPos - part.Position).Magnitude <= range then
+                    seenParts[part] = true
+                    table.insert(spreadTargets, part)
+                end
+            end
+
+            for _, entry in ipairs(AttackState.Hits) do
+                local part = (type(entry) == "table") and entry[2] or ((typeof(entry) == "Instance" and entry:IsA("BasePart")) and entry or nil)
+                if part and part:IsDescendantOf(Workspace) and not seenParts[part] then
+                    local hum = part.Parent and part.Parent:FindFirstChildOfClass("Humanoid")
+                    if not hum or hum.Health > 0 then
+                        seenParts[part] = true
+                        table.insert(spreadTargets, part)
+                        if #spreadTargets >= 8 then
+                            break
+                        end
+                    end
+                end
+            end
+
+            StatusInfo.TargetCount = #spreadTargets
+            if #spreadTargets == 0 then
+                StatusInfo.State = "No Targets"
+                return
+            end
+
+            tool:SetAttribute("LocalTotalShots", (tool:GetAttribute("LocalTotalShots") or 0) + (#spreadTargets * shootAmount))
+            fireGunValidator()
+
+            if AttackState.ShootGun then
+                for _ = 1, shootAmount do
+                    for _, part in ipairs(spreadTargets) do
+                        AttackState.ShootGun:FireServer(part.Position, { part })
+                    end
+                end
+            end
+            StatusInfo.State = "Firing (Spread)"
+            return
+        end
+    elseif shootType == "Projectile" or name == "Cannon" or name == "Bazooka" or shootType == "Custom" or name == "Skull Guitar" or name == "Soul Guitar" then
+        collectGunHits(250, true)
+        StatusInfo.TargetCount = #AttackState.Hits
+        local targetPos, targetPart = selectSingleTarget(250)
+        if not targetPart then
+            StatusInfo.State = "No Targets"
+            return
+        end
+        local cd = (shootType == "Projectile" and 3.5) or 1.5
+        AttackState.GunDebounce = tick() + cd
+        fireOtherGun(tool, targetPos, targetPart, shootAmount)
+        StatusInfo.State = "Firing (" .. name .. ")"
+    else
+        collectGunHits(200, true)
+        StatusInfo.TargetCount = #AttackState.Hits
+        if #AttackState.Hits == 0 then
+            StatusInfo.State = "No Targets"
+            return
+        end
+        local targetPos, targetPart = selectSingleTarget(200)
+        if not targetPart then
+            StatusInfo.State = "No Targets"
+            return
+        end
+        AttackState.GunDebounce = tick() + 0.4
+        fireOtherGun(tool, targetPos, targetPart, shootAmount)
+        StatusInfo.State = "Firing (" .. name .. ")"
+    end
+end
+
+local function resolveWeaponType(tool)
+    if not tool then
+        return nil
+    end
+    if tool.Name == "Dragonstorm" then
+        return "Gun"
+    end
+    local weaponType = tool.ToolTip
+    if (not weaponType or weaponType == "") and AttackState.CombatUtils then
+        pcall(function()
+            local wName = AttackState.CombatUtils:GetWeaponName(tool)
+            local wData = AttackState.CombatUtils:GetWeaponData(wName)
+            if wData and wData.WeaponType then
+                weaponType = wData.WeaponType
+            end
+        end)
+    end
+    return weaponType
+end
+
+local function attackStep()
+    if not Settings.AutoAttackGun then
+        StatusInfo.State = "Paused"
+        StatusInfo.TargetCount = 0
+        return
+    end
+
+    local attackDelay = math.clamp(tonumber(Settings.AttackDelay) or 0.08, 0.01, 1.0)
+    local now = tick()
+    if now - AttackState.LastAttack < attackDelay then
+        return
+    end
+    AttackState.LastAttack = now
+
+    local char = LocalPlayer.Character or Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if not tool then
+        StatusInfo.ToolName = "None"
+        StatusInfo.TargetCount = 0
+        StatusInfo.State = "Equip Dragonstorm"
+        return
+    end
+
+    StatusInfo.ToolName = tool.Name
+    local weaponType = resolveWeaponType(tool)
+    if weaponType == "Gun" then
+        shootGun(tool)
+    else
+        StatusInfo.TargetCount = 0
+        StatusInfo.State = "Equip Dragonstorm"
+    end
+end
+
+-- =========================================================================
+-- Standalone UI
+-- =========================================================================
+
+local function getUiParent()
+    if typeof(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then
+            return hui
+        end
+    end
+    local ok, coreGui = pcall(function()
+        return clonerefFn(game:GetService("CoreGui"))
+    end)
+    if ok and coreGui then
+        return coreGui
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function buildUI()
+    local parent = getUiParent()
+    local oldGui = parent:FindFirstChild("DragonstormStandaloneUI")
+    if oldGui then
+        oldGui:Destroy()
+    end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "DragonstormStandaloneUI"
+    screenGui.ResetOnSpawn = false
+    screenGui.IgnoreGuiInset = true
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = parent
+
+    local theme = {
+        Bg = Color3.fromRGB(18, 16, 26),
+        Header = Color3.fromRGB(25, 22, 37),
+        Card = Color3.fromRGB(28, 25, 41),
+        CardHover = Color3.fromRGB(36, 32, 53),
+        Border = Color3.fromRGB(65, 56, 98),
+        Accent = Color3.fromRGB(139, 92, 246),
+        AccentSoft = Color3.fromRGB(109, 40, 217),
+        Text = Color3.fromRGB(244, 242, 255),
+        SubText = Color3.fromRGB(165, 158, 194),
+        ToggleOff = Color3.fromRGB(55, 49, 78),
+        Danger = Color3.fromRGB(239, 68, 68),
+    }
+
+    local WINDOW_WIDTH = 320
+    local HEADER_HEIGHT = 44
+
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.new(0, WINDOW_WIDTH, 0, 360)
+    mainFrame.Position = UDim2.new(0.5, -WINDOW_WIDTH / 2, 0.5, -180)
+    mainFrame.BackgroundColor3 = theme.Bg
+    mainFrame.BorderSizePixel = 0
+    mainFrame.ClipsDescendants = true
+    mainFrame.Parent = screenGui
+
+    local mainCorner = Instance.new("UICorner")
+    mainCorner.CornerRadius = UDim.new(0, 10)
+    mainCorner.Parent = mainFrame
+
+    local mainStroke = Instance.new("UIStroke")
+    mainStroke.Color = theme.Border
+    mainStroke.Thickness = 1.2
+    mainStroke.Parent = mainFrame
+
+    -- Header Bar
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, HEADER_HEIGHT)
+    header.BackgroundColor3 = theme.Header
+    header.BorderSizePixel = 0
+    header.Parent = mainFrame
+
+    local headerCorner = Instance.new("UICorner")
+    headerCorner.CornerRadius = UDim.new(0, 10)
+    headerCorner.Parent = header
+
+    local headerBottomMask = Instance.new("Frame")
+    headerBottomMask.Size = UDim2.new(1, 0, 0, 10)
+    headerBottomMask.Position = UDim2.new(0, 0, 1, -10)
+    headerBottomMask.BackgroundColor3 = theme.Header
+    headerBottomMask.BorderSizePixel = 0
+    headerBottomMask.Parent = header
+
+    local accentDot = Instance.new("Frame")
+    accentDot.Size = UDim2.new(0, 8, 0, 8)
+    accentDot.Position = UDim2.new(0, 12, 0.5, -4)
+    accentDot.BackgroundColor3 = theme.Accent
+    accentDot.BorderSizePixel = 0
+    accentDot.Parent = header
+    Instance.new("UICorner", accentDot).CornerRadius = UDim.new(1, 0)
+
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Position = UDim2.new(0, 26, 0, 5)
+    titleLabel.Size = UDim2.new(1, -96, 0, 18)
+    titleLabel.Font = Enum.Font.GothamBold
+    titleLabel.Text = "Dragonstorm"
+    titleLabel.TextColor3 = theme.Text
+    titleLabel.TextSize = 14
+    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    titleLabel.Parent = header
+
+    local subtitleLabel = Instance.new("TextLabel")
+    subtitleLabel.BackgroundTransparency = 1
+    subtitleLabel.Position = UDim2.new(0, 26, 0, 22)
+    subtitleLabel.Size = UDim2.new(1, -96, 0, 14)
+    subtitleLabel.Font = Enum.Font.Gotham
+    subtitleLabel.Text = "Standalone Gun Controller"
+    subtitleLabel.TextColor3 = theme.SubText
+    subtitleLabel.TextSize = 11
+    subtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    subtitleLabel.Parent = header
+
+    local minimizeBtn = Instance.new("TextButton")
+    minimizeBtn.Size = UDim2.new(0, 26, 0, 26)
+    minimizeBtn.Position = UDim2.new(1, -62, 0.5, -13)
+    minimizeBtn.BackgroundColor3 = theme.Card
+    minimizeBtn.Text = "-"
+    minimizeBtn.Font = Enum.Font.GothamBold
+    minimizeBtn.TextSize = 16
+    minimizeBtn.TextColor3 = theme.Text
+    minimizeBtn.AutoButtonColor = false
+    minimizeBtn.Parent = header
+    Instance.new("UICorner", minimizeBtn).CornerRadius = UDim.new(0, 6)
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 26, 0, 26)
+    closeBtn.Position = UDim2.new(1, -32, 0.5, -13)
+    closeBtn.BackgroundColor3 = theme.Card
+    closeBtn.Text = "X"
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 12
+    closeBtn.TextColor3 = theme.Text
+    closeBtn.AutoButtonColor = false
+    closeBtn.Parent = header
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+    -- Content Container
+    local contentFrame = Instance.new("Frame")
+    contentFrame.Name = "Content"
+    contentFrame.Position = UDim2.new(0, 0, 0, HEADER_HEIGHT)
+    contentFrame.Size = UDim2.new(1, 0, 1, -HEADER_HEIGHT)
+    contentFrame.BackgroundTransparency = 1
+    contentFrame.Parent = mainFrame
+
+    local contentPad = Instance.new("UIPadding")
+    contentPad.PaddingTop = UDim.new(0, 10)
+    contentPad.PaddingBottom = UDim.new(0, 10)
+    contentPad.PaddingLeft = UDim.new(0, 12)
+    contentPad.PaddingRight = UDim.new(0, 12)
+    contentPad.Parent = contentFrame
+
+    local listLayout = Instance.new("UIListLayout")
+    listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    listLayout.Padding = UDim.new(0, 6)
+    listLayout.Parent = contentFrame
+
+    local minimized = false
+    local function updateWindowSize(animate)
+        if minimized then
+            if animate then
+                TweenService:Create(mainFrame, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                    Size = UDim2.new(0, WINDOW_WIDTH, 0, HEADER_HEIGHT),
+                }):Play()
+            else
+                mainFrame.Size = UDim2.new(0, WINDOW_WIDTH, 0, HEADER_HEIGHT)
+            end
+            return
+        end
+
+        local targetHeight = HEADER_HEIGHT + listLayout.AbsoluteContentSize.Y + 20
+        if animate then
+            TweenService:Create(mainFrame, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Size = UDim2.new(0, WINDOW_WIDTH, 0, targetHeight),
+            }):Play()
+        else
+            mainFrame.Size = UDim2.new(0, WINDOW_WIDTH, 0, targetHeight)
+        end
+    end
+
+    trackConnection(listLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+        if not minimized then
+            updateWindowSize(false)
+        end
+    end))
+
+    -- Dragging support
     local dragging = false
-    local dragStart, startPos
-    title.InputBegan:Connect(function(input)
+    local dragInput = nil
+    local dragStart = nil
+    local startPos = nil
+
+    trackConnection(header.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
-            startPos = win.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                end
-            end)
+            startPos = mainFrame.Position
         end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+    end))
+
+    trackConnection(header.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end))
+
+    trackConnection(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    trackConnection(UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == dragInput and dragStart and startPos then
             local delta = input.Position - dragStart
-            win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            mainFrame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
         end
-    end)
+    end))
 
-    -- 一列開關
-    local function addRow(y, label, getter, setter)
-        local row = Instance.new("Frame")
-        row.Size = UDim2.new(1, -20, 0, 32)
-        row.Position = UDim2.new(0, 10, 0, y)
-        row.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
-        row.BorderSizePixel = 0
-        row.Parent = win
+    local layoutOrder = 0
+    local function nextOrder()
+        layoutOrder = layoutOrder + 1
+        return layoutOrder
+    end
 
-        local rc = Instance.new("UICorner")
-        rc.CornerRadius = UDim.new(0, 6)
-        rc.Parent = row
+    local function createCard(height)
+        local card = Instance.new("Frame")
+        card.Size = UDim2.new(1, 0, 0, height)
+        card.BackgroundColor3 = theme.Card
+        card.BorderSizePixel = 0
+        card.LayoutOrder = nextOrder()
+        card.Parent = contentFrame
+        Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+        return card
+    end
 
-        local txt = Instance.new("TextLabel")
-        txt.Size = UDim2.new(1, -64, 1, 0)
-        txt.Position = UDim2.new(0, 10, 0, 0)
-        txt.BackgroundTransparency = 1
-        txt.Font = Enum.Font.SourceSans
-        txt.TextSize = 14
-        txt.TextColor3 = Color3.fromRGB(220, 220, 228)
-        txt.TextXAlignment = Enum.TextXAlignment.Left
-        txt.Text = label
-        txt.Parent = row
+    local function createToggleControl(labelText, settingKey, descText)
+        local hasDesc = descText ~= nil and descText ~= ""
+        local card = createCard(hasDesc and 50 or 40)
 
-        local pill = Instance.new("Frame")
-        pill.Size = UDim2.fromOffset(40, 20)
-        pill.Position = UDim2.new(1, -50, 0.5, -10)
-        pill.BackgroundColor3 = Color3.fromRGB(63, 63, 70)
-        pill.BorderSizePixel = 0
-        pill.Parent = row
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Position = UDim2.new(0, 12, 0, hasDesc and 7 or 0)
+        label.Size = UDim2.new(1, -68, 0, hasDesc and 18 or 40)
+        label.Font = Enum.Font.GothamSemibold
+        label.Text = labelText
+        label.TextColor3 = theme.Text
+        label.TextSize = 13
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Parent = card
 
-        local pc = Instance.new("UICorner")
-        pc.CornerRadius = UDim.new(1, 0)
-        pc.Parent = pill
+        if hasDesc then
+            local desc = Instance.new("TextLabel")
+            desc.BackgroundTransparency = 1
+            desc.Position = UDim2.new(0, 12, 0, 26)
+            desc.Size = UDim2.new(1, -68, 0, 16)
+            desc.Font = Enum.Font.Gotham
+            desc.Text = descText
+            desc.TextColor3 = theme.SubText
+            desc.TextSize = 10
+            desc.TextXAlignment = Enum.TextXAlignment.Left
+            desc.Parent = card
+        end
+
+        local switchBg = Instance.new("Frame")
+        switchBg.Size = UDim2.new(0, 42, 0, 22)
+        switchBg.Position = UDim2.new(1, -52, 0.5, -11)
+        switchBg.BackgroundColor3 = Settings[settingKey] and theme.Accent or theme.ToggleOff
+        switchBg.BorderSizePixel = 0
+        switchBg.Parent = card
+        Instance.new("UICorner", switchBg).CornerRadius = UDim.new(1, 0)
 
         local knob = Instance.new("Frame")
-        knob.Size = UDim2.fromOffset(16, 16)
-        knob.Position = UDim2.new(0, 2, 0.5, -8)
-        knob.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
+        knob.Size = UDim2.new(0, 16, 0, 16)
+        knob.Position = Settings[settingKey] and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+        knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
         knob.BorderSizePixel = 0
-        knob.Parent = pill
+        knob.Parent = switchBg
+        Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
 
-        local kc = Instance.new("UICorner")
-        kc.CornerRadius = UDim.new(1, 0)
-        kc.Parent = knob
+        local hitbox = Instance.new("TextButton")
+        hitbox.Size = UDim2.new(1, 0, 1, 0)
+        hitbox.BackgroundTransparency = 1
+        hitbox.Text = ""
+        hitbox.Parent = card
 
-        local function refresh()
-            local on = getter()
-            pill.BackgroundColor3 = on and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(63, 63, 70)
-            knob.Position = on and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+        local function refresh(animate)
+            local state = Settings[settingKey] == true
+            local targetColor = state and theme.Accent or theme.ToggleOff
+            local targetPos = state and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+            if animate then
+                TweenService:Create(switchBg, TweenInfo.new(0.14), { BackgroundColor3 = targetColor }):Play()
+                TweenService:Create(knob, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = targetPos }):Play()
+            else
+                switchBg.BackgroundColor3 = targetColor
+                knob.Position = targetPos
+            end
         end
 
-        row.InputBegan:Connect(function(input)
+        trackConnection(hitbox.MouseButton1Click:Connect(function()
+            Settings[settingKey] = not Settings[settingKey]
+            refresh(true)
+        end))
+
+        refresh(false)
+    end
+
+    local function createDropdownControl(labelText, settingKey, options, descText)
+        local baseHeight = 58
+        local optionHeight = 28
+        local expandedHeight = baseHeight + (#options * (optionHeight + 4)) + 6
+
+        local card = createCard(baseHeight)
+        card.ClipsDescendants = true
+
+        local headerBtn = Instance.new("TextButton")
+        headerBtn.Size = UDim2.new(1, 0, 0, baseHeight)
+        headerBtn.BackgroundTransparency = 1
+        headerBtn.Text = ""
+        headerBtn.Parent = card
+
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Position = UDim2.new(0, 12, 0, 7)
+        label.Size = UDim2.new(0.5, -12, 0, 18)
+        label.Font = Enum.Font.GothamSemibold
+        label.Text = labelText
+        label.TextColor3 = theme.Text
+        label.TextSize = 13
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Parent = headerBtn
+
+        local desc = Instance.new("TextLabel")
+        desc.BackgroundTransparency = 1
+        desc.Position = UDim2.new(0, 12, 0, 26)
+        desc.Size = UDim2.new(1, -24, 0, 24)
+        desc.Font = Enum.Font.Gotham
+        desc.Text = descText or ""
+        desc.TextColor3 = theme.SubText
+        desc.TextSize = 10
+        desc.TextWrapped = true
+        desc.TextXAlignment = Enum.TextXAlignment.Left
+        desc.TextYAlignment = Enum.TextYAlignment.Top
+        desc.Parent = headerBtn
+
+        local valuePill = Instance.new("Frame")
+        valuePill.Size = UDim2.new(0, 130, 0, 24)
+        valuePill.Position = UDim2.new(1, -140, 0, 6)
+        valuePill.BackgroundColor3 = theme.Header
+        valuePill.BorderSizePixel = 0
+        valuePill.Parent = headerBtn
+        Instance.new("UICorner", valuePill).CornerRadius = UDim.new(0, 6)
+        local pillStroke = Instance.new("UIStroke", valuePill)
+        pillStroke.Color = theme.Border
+        pillStroke.Thickness = 1
+
+        local valueLabel = Instance.new("TextLabel")
+        valueLabel.BackgroundTransparency = 1
+        valueLabel.Position = UDim2.new(0, 8, 0, 0)
+        valueLabel.Size = UDim2.new(1, -24, 1, 0)
+        valueLabel.Font = Enum.Font.GothamMedium
+        valueLabel.Text = tostring(Settings[settingKey])
+        valueLabel.TextColor3 = theme.Text
+        valueLabel.TextSize = 11
+        valueLabel.TextXAlignment = Enum.TextXAlignment.Left
+        valueLabel.Parent = valuePill
+
+        local arrowLabel = Instance.new("TextLabel")
+        arrowLabel.BackgroundTransparency = 1
+        arrowLabel.Position = UDim2.new(1, -18, 0, 0)
+        arrowLabel.Size = UDim2.new(0, 14, 1, 0)
+        arrowLabel.Font = Enum.Font.GothamBold
+        arrowLabel.Text = "v"
+        arrowLabel.TextColor3 = theme.SubText
+        arrowLabel.TextSize = 11
+        arrowLabel.Parent = valuePill
+
+        local optionsList = Instance.new("Frame")
+        optionsList.Position = UDim2.new(0, 10, 0, baseHeight)
+        optionsList.Size = UDim2.new(1, -20, 0, #options * (optionHeight + 4))
+        optionsList.BackgroundTransparency = 1
+        optionsList.Parent = card
+
+        local optLayout = Instance.new("UIListLayout")
+        optLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        optLayout.Padding = UDim.new(0, 4)
+        optLayout.Parent = optionsList
+
+        local isOpen = false
+        local optionButtons = {}
+
+        local function refreshOptions()
+            valueLabel.Text = tostring(Settings[settingKey])
+            for optName, btn in pairs(optionButtons) do
+                local selected = (Settings[settingKey] == optName)
+                btn.BackgroundColor3 = selected and theme.AccentSoft or theme.Header
+                btn.TextColor3 = theme.Text
+            end
+        end
+
+        local function setOpen(open)
+            isOpen = open
+            arrowLabel.Text = isOpen and "^" or "v"
+            local targetH = isOpen and expandedHeight or baseHeight
+            TweenService:Create(card, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Size = UDim2.new(1, 0, 0, targetH),
+            }):Play()
+        end
+
+        for idx, opt in ipairs(options) do
+            local optBtn = Instance.new("TextButton")
+            optBtn.Size = UDim2.new(1, 0, 0, optionHeight)
+            optBtn.BackgroundColor3 = theme.Header
+            optBtn.Font = Enum.Font.GothamMedium
+            optBtn.Text = opt
+            optBtn.TextSize = 12
+            optBtn.TextColor3 = theme.Text
+            optBtn.AutoButtonColor = false
+            optBtn.LayoutOrder = idx
+            optBtn.Parent = optionsList
+            Instance.new("UICorner", optBtn).CornerRadius = UDim.new(0, 6)
+
+            optionButtons[opt] = optBtn
+            trackConnection(optBtn.MouseButton1Click:Connect(function()
+                Settings[settingKey] = opt
+                refreshOptions()
+                setOpen(false)
+            end))
+        end
+
+        trackConnection(headerBtn.MouseButton1Click:Connect(function()
+            setOpen(not isOpen)
+        end))
+
+        refreshOptions()
+    end
+
+    local function createSliderControl(labelText, settingKey, minVal, maxVal, stepVal, descTextOrFn, formatFn)
+        local step = stepVal or 1
+        local card = createCard(76)
+
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Position = UDim2.new(0, 12, 0, 7)
+        label.Size = UDim2.new(1, -124, 0, 18)
+        label.Font = Enum.Font.GothamSemibold
+        label.Text = labelText
+        label.TextColor3 = theme.Text
+        label.TextSize = 13
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Parent = card
+
+        local desc = Instance.new("TextLabel")
+        desc.BackgroundTransparency = 1
+        desc.Position = UDim2.new(0, 12, 0, 26)
+        desc.Size = UDim2.new(1, -24, 0, 14)
+        desc.Font = Enum.Font.Gotham
+        desc.Text = type(descTextOrFn) == "string" and descTextOrFn or ""
+        desc.TextColor3 = theme.SubText
+        desc.TextSize = 10
+        desc.TextXAlignment = Enum.TextXAlignment.Left
+        desc.Parent = card
+
+        -- Minus / Value / Plus stepper controls
+        local minusBtn = Instance.new("TextButton")
+        minusBtn.Size = UDim2.new(0, 22, 0, 20)
+        minusBtn.Position = UDim2.new(1, -104, 0, 7)
+        minusBtn.BackgroundColor3 = theme.Header
+        minusBtn.Text = "-"
+        minusBtn.Font = Enum.Font.GothamBold
+        minusBtn.TextSize = 13
+        minusBtn.TextColor3 = theme.Text
+        minusBtn.AutoButtonColor = false
+        minusBtn.Parent = card
+        Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 5)
+
+        local valueLabel = Instance.new("TextLabel")
+        valueLabel.Size = UDim2.new(0, 46, 0, 20)
+        valueLabel.Position = UDim2.new(1, -80, 0, 7)
+        valueLabel.BackgroundColor3 = theme.Header
+        valueLabel.Font = Enum.Font.GothamBold
+        valueLabel.TextSize = 11
+        valueLabel.TextColor3 = theme.Accent
+        valueLabel.Text = tostring(Settings[settingKey])
+        valueLabel.Parent = card
+        Instance.new("UICorner", valueLabel).CornerRadius = UDim.new(0, 5)
+
+        local plusBtn = Instance.new("TextButton")
+        plusBtn.Size = UDim2.new(0, 22, 0, 20)
+        plusBtn.Position = UDim2.new(1, -32, 0, 7)
+        plusBtn.BackgroundColor3 = theme.Header
+        plusBtn.Text = "+"
+        plusBtn.Font = Enum.Font.GothamBold
+        plusBtn.TextSize = 13
+        plusBtn.TextColor3 = theme.Text
+        plusBtn.AutoButtonColor = false
+        plusBtn.Parent = card
+        Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 5)
+
+        -- Slider track
+        local trackArea = Instance.new("TextButton")
+        trackArea.Position = UDim2.new(0, 12, 0, 46)
+        trackArea.Size = UDim2.new(1, -24, 0, 20)
+        trackArea.BackgroundTransparency = 1
+        trackArea.Text = ""
+        trackArea.AutoButtonColor = false
+        trackArea.Parent = card
+
+        local trackBg = Instance.new("Frame")
+        trackBg.Position = UDim2.new(0, 0, 0.5, -3)
+        trackBg.Size = UDim2.new(1, 0, 0, 6)
+        trackBg.BackgroundColor3 = theme.ToggleOff
+        trackBg.BorderSizePixel = 0
+        trackBg.Active = false
+        trackBg.Parent = trackArea
+        Instance.new("UICorner", trackBg).CornerRadius = UDim.new(1, 0)
+
+        local trackFill = Instance.new("Frame")
+        trackFill.Size = UDim2.new(0, 0, 1, 0)
+        trackFill.BackgroundColor3 = theme.Accent
+        trackFill.BorderSizePixel = 0
+        trackFill.Active = false
+        trackFill.Parent = trackBg
+        Instance.new("UICorner", trackFill).CornerRadius = UDim.new(1, 0)
+
+        local thumb = Instance.new("Frame")
+        thumb.Size = UDim2.new(0, 14, 0, 14)
+        thumb.AnchorPoint = Vector2.new(0.5, 0.5)
+        thumb.Position = UDim2.new(0, 0, 0.5, 0)
+        thumb.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        thumb.BorderSizePixel = 0
+        thumb.Active = false
+        thumb.Parent = trackBg
+        Instance.new("UICorner", thumb).CornerRadius = UDim.new(1, 0)
+
+        local function setValue(val)
+            local clamped = math.clamp(val, minVal, maxVal)
+            local snapped = minVal + math.floor((clamped - minVal) / step + 0.5) * step
+            snapped = tonumber(string.format("%.4f", snapped)) or snapped
+            snapped = math.clamp(snapped, minVal, maxVal)
+
+            Settings[settingKey] = snapped
+            valueLabel.Text = formatFn and formatFn(snapped) or tostring(snapped)
+            if type(descTextOrFn) == "function" then
+                desc.Text = descTextOrFn(snapped)
+            end
+
+            local span = maxVal - minVal
+            local ratio = span > 0 and ((snapped - minVal) / span) or 0
+            trackFill.Size = UDim2.new(ratio, 0, 1, 0)
+            thumb.Position = UDim2.new(ratio, 0, 0.5, 0)
+        end
+
+        local function updateFromInput(posX)
+            local absX = trackBg.AbsolutePosition.X
+            local width = trackBg.AbsoluteSize.X
+            if width <= 0 then
+                return
+            end
+            local ratio = math.clamp((posX - absX) / width, 0, 1)
+            setValue(minVal + ratio * (maxVal - minVal))
+        end
+
+        local sliding = false
+        trackConnection(trackArea.InputBegan:Connect(function(input)
             if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-                setter(not getter())
-                refresh()
+                sliding = true
+                updateFromInput(input.Position.X)
             end
-        end)
+        end))
 
-        refresh()
+        trackConnection(UserInputService.InputChanged:Connect(function(input)
+            if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                updateFromInput(input.Position.X)
+            end
+        end))
+
+        trackConnection(UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                sliding = false
+            end
+        end))
+
+        trackConnection(minusBtn.MouseButton1Click:Connect(function()
+            setValue((Settings[settingKey] or minVal) - step)
+        end))
+
+        trackConnection(plusBtn.MouseButton1Click:Connect(function()
+            setValue((Settings[settingKey] or minVal) + step)
+        end))
+
+        setValue(Settings[settingKey] or minVal)
     end
 
-    addRow(42,  "主開關", function() return _G.DGM_Main end,    function(v) _G.DGM_Main = v end)
-    addRow(78,  "打玩家", function() return _G.DGM_Players end, function(v) _G.DGM_Players = v end)
-    addRow(114, "打怪物", function() return _G.DGM_Mobs end,    function(v) _G.DGM_Mobs = v end)
+    -- Build requested controls
+    createToggleControl("Auto Attack Gun", "AutoAttackGun", "Auto-fire equipped Dragonstorm / Gun")
+    createSliderControl(
+        "Attack Delay",
+        "AttackDelay",
+        0.01,
+        1.00,
+        0.01,
+        function(val)
+            return string.format("Cycle interval: %.2fs (~%.1f cycles/s)", val, 1 / math.max(0.01, val))
+        end,
+        function(val)
+            return string.format("%.2fs", val)
+        end
+    )
+    createDropdownControl(
+        "Dragonstorm Mode",
+        "DragonstormMode",
+        { "Spread Damage", "Single Damage" },
+        "Choose between Spread Damage or Single Damage for Dragonstorm gun"
+    )
+    createSliderControl("Gun Shoot Amount", "ShootAmount", 1, 10, 1, "Number of shots to fire per attack cycle")
+    createToggleControl("Attack mobs", "attackmobs", "Target NPC enemies within range")
+    createToggleControl("Attack players", "attackplayers", "Target enemy players (when PvP enabled)")
+    createToggleControl("Attack SeaBeasts / Boats", "AttackSeaBeasts", "SeaBeasts (RootPart/seabeast/hair) + enemy ships")
 
-    -- 射速滑桿（間隔秒數，0~1）
-    local rateLabel = Instance.new("TextLabel")
-    rateLabel.Size = UDim2.new(0, 140, 0, 18)
-    rateLabel.Position = UDim2.new(0, 10, 0, 154)
-    rateLabel.BackgroundTransparency = 1
-    rateLabel.Font = Enum.Font.SourceSans
-    rateLabel.TextSize = 13
-    rateLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
-    rateLabel.TextXAlignment = Enum.TextXAlignment.Left
-    rateLabel.Text = "射速間隔（秒）"
-    rateLabel.Parent = win
+    -- Footer Status Card
+    local statusCard = createCard(34)
+    statusCard.BackgroundColor3 = theme.Header
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Position = UDim2.new(0, 10, 0, 0)
+    statusLabel.Size = UDim2.new(1, -20, 1, 0)
+    statusLabel.Font = Enum.Font.Gotham
+    statusLabel.Text = "Status: Initializing..."
+    statusLabel.TextColor3 = theme.SubText
+    statusLabel.TextSize = 11
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.Parent = statusCard
 
-    local rateValue = Instance.new("TextLabel")
-    rateValue.Size = UDim2.new(0, 80, 0, 18)
-    rateValue.AnchorPoint = Vector2.new(1, 0)
-    rateValue.Position = UDim2.new(1, -10, 0, 154)
-    rateValue.BackgroundTransparency = 1
-    rateValue.Font = Enum.Font.SourceSansBold
-    rateValue.TextSize = 13
-    rateValue.TextColor3 = Color3.fromRGB(235, 235, 240)
-    rateValue.TextXAlignment = Enum.TextXAlignment.Right
-    rateValue.Text = "0.085"
-    rateValue.Parent = win
+    local hintLabel = Instance.new("TextLabel")
+    hintLabel.BackgroundTransparency = 1
+    hintLabel.Size = UDim2.new(1, 0, 0, 14)
+    hintLabel.Font = Enum.Font.Gotham
+    hintLabel.Text = "RightShift: Show / Hide UI"
+    hintLabel.TextColor3 = theme.SubText
+    hintLabel.TextSize = 10
+    hintLabel.LayoutOrder = nextOrder()
+    hintLabel.Parent = contentFrame
 
-    local track = Instance.new("Frame")
-    track.Size = UDim2.new(1, -20, 0, 6)
-    track.Position = UDim2.new(0, 10, 0, 180)
-    track.BackgroundColor3 = Color3.fromRGB(63, 63, 70)
-    track.BorderSizePixel = 0
-    track.Parent = win
+    updateWindowSize(false)
+    local initialHeight = HEADER_HEIGHT + listLayout.AbsoluteContentSize.Y + 20
+    mainFrame.Position = UDim2.new(0.5, -WINDOW_WIDTH / 2, 0.5, -math.floor(initialHeight / 2))
 
-    local tc = Instance.new("UICorner")
-    tc.CornerRadius = UDim.new(1, 0)
-    tc.Parent = track
+    -- Minimize / Close / Keybind
+    trackConnection(minimizeBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        minimizeBtn.Text = minimized and "+" or "-"
+        updateWindowSize(true)
+    end))
 
-    local fill = Instance.new("Frame")
-    fill.Size = UDim2.new(0, 0, 1, 0)
-    fill.BackgroundColor3 = Color3.fromRGB(34, 197, 94)
-    fill.BorderSizePixel = 0
-    fill.Parent = track
-
-    local fc = Instance.new("UICorner")
-    fc.CornerRadius = UDim.new(1, 0)
-    fc.Parent = fill
-
-    local knob = Instance.new("Frame")
-    knob.Size = UDim2.fromOffset(14, 14)
-    knob.AnchorPoint = Vector2.new(0.5, 0.5)
-    knob.Position = UDim2.new(0, 0, 0.5, 0)
-    knob.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
-    knob.BorderSizePixel = 0
-    knob.Parent = track
-
-    local kc = Instance.new("UICorner")
-    kc.CornerRadius = UDim.new(1, 0)
-    kc.Parent = knob
-
-    local function setRate(v)
-        v = math.clamp(v, 0, 1)
-        _G.DGM_Interval = v
-        fill.Size = UDim2.new(v, 0, 1, 0)
-        knob.Position = UDim2.new(v, 0, 0.5, 0)
-        rateValue.Text = string.format("%.3f", v)
+    local function destroyAll()
+        running = false
+        for _, conn in ipairs(connections) do
+            pcall(function()
+                conn:Disconnect()
+            end)
+        end
+        table.clear(connections)
+        if screenGui and screenGui.Parent then
+            screenGui:Destroy()
+        end
+        if env.DragonstormStandalone and env.DragonstormStandalone.Destroy == destroyAll then
+            env.DragonstormStandalone = nil
+        end
     end
-    setRate(_G.DGM_Interval)
 
-    local sliding = false
-    local function updateFromX(x)
-        local w = track.AbsoluteSize.X
-        if w <= 0 then return end
-        setRate((x - track.AbsolutePosition.X) / w)
-    end
-    track.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            sliding = true
-            updateFromX(input.Position.X)
+    trackConnection(closeBtn.MouseButton1Click:Connect(function()
+        destroyAll()
+    end))
+
+    trackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if not gameProcessed and input.KeyCode == Enum.KeyCode.RightShift then
+            screenGui.Enabled = not screenGui.Enabled
         end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            updateFromX(input.Position.X)
+    end))
+
+    -- Live status updater
+    local lastStatusText = ""
+    trackConnection(RunService.Heartbeat:Connect(function()
+        if not running then
+            return
         end
-    end)
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            sliding = false
+        local nextText = string.format(
+            "Status: %s | Tool: %s | Targets: %d",
+            StatusInfo.State,
+            StatusInfo.ToolName,
+            StatusInfo.TargetCount
+        )
+        if nextText ~= lastStatusText then
+            lastStatusText = nextText
+            statusLabel.Text = nextText
         end
-    end)
+    end))
+
+    return destroyAll
 end
 
-local ok, err = pcall(buildUI)
-if not ok then
-    warn("[龍炮m1] UI 建立失敗: " .. tostring(err))
-end
+local destroyFn = buildUI()
 
--- ============================================================
--- 攻擊邏輯（原樣搬自 人擠人.lua 的「枪械 m1」區塊）
--- ============================================================
+env.DragonstormStandalone = {
+    Settings = Settings,
+    AttackState = AttackState,
+    ShootGun = shootGun,
+    -- 方便除錯/測試海獸目標
+    getSeaBeastHitParts = getSeaBeastHitParts,
+    isSeaBeastModel = isSeaBeastModel,
+    collectGunHits = collectGunHits,
+    isTargetReady = isTargetReady,
+    Destroy = destroyFn,
+}
+
+-- Main Auto Attack Gun loop (adapts polling to AttackDelay)
 task.spawn(function()
-    local Modules = ReplicatedStorage:WaitForChild("Modules")
-    local DragonNet = Modules:WaitForChild("Net")
-    local ShootGunEvent = DragonNet:WaitForChild("RE/ShootGunEvent")
-    local Validator2 = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Validator2")
-    local getupval = debug.getupvalue or getupvalue
-    local setupval = debug.setupvalue or setupvalue
-    local getupvals = debug.getupvalues or getupvalues
-    local ShootFunction
-    local V_Idx = { v26 = 12, v22 = 13, v25 = 14, v21 = 15, v23 = 16, v24 = 17, v27 = 18 }
-    local function InitDragonGun()
-        local success, result = pcall(require, ReplicatedStorage:WaitForChild("Controllers"):WaitForChild("CombatController"))
-        if success and type(result) == "table" and result.Attack then ShootFunction = getupval(result.Attack, 9) end
-    end
-    local function GetNextValidator()
-        if not ShootFunction then InitDragonGun() end
-        if not ShootFunction then return 0, 0 end
-        local upvals = getupvals(ShootFunction)
-        if not upvals then return 0, 0 end
-        if upvals[V_Idx.v21] ~= 727595 then
-            for i, v in pairs(upvals) do
-                if v == 727595 then
-                    local offset = i - 15
-                    V_Idx.v21 = i; V_Idx.v22 = 13 + offset; V_Idx.v23 = 16 + offset; V_Idx.v24 = 17 + offset
-                    V_Idx.v26 = 12 + offset; V_Idx.v25 = 14 + offset; V_Idx.v27 = 18 + offset
-                    break
-                end
+    while running do
+        if Settings.AutoAttackGun then
+            pcall(attackStep)
+            local delayVal = tonumber(Settings.AttackDelay) or 0.08
+            if delayVal < 0.04 then
+                RunService.Heartbeat:Wait()
+            else
+                task.wait(math.min(0.03, delayVal))
             end
+        else
+            StatusInfo.State = "Paused"
+            StatusInfo.TargetCount = 0
+            task.wait(0.25)
         end
-        local v1 = getupval(ShootFunction, V_Idx.v21)
-        local v2 = getupval(ShootFunction, V_Idx.v22)
-        local v3 = getupval(ShootFunction, V_Idx.v23)
-        local v4 = getupval(ShootFunction, V_Idx.v24)
-        local v5 = getupval(ShootFunction, V_Idx.v25)
-        local v6 = getupval(ShootFunction, V_Idx.v26)
-        local v7 = getupval(ShootFunction, V_Idx.v27)
-        if not (v1 and v2 and v3 and v4 and v5 and v6 and v7) then return 0, 0 end
-        local v8 = v6 * v2
-        local v9 = (v5 * v2 + v6 * v1) % v3
-        v9 = (v9 * v3 + v8) % v4
-        v5 = math.floor(v9 / v3)
-        v6 = v9 - v5 * v3
-        v7 = v7 + 1
-        setupval(ShootFunction, V_Idx.v25, v5); setupval(ShootFunction, V_Idx.v26, v6); setupval(ShootFunction, V_Idx.v27, v7)
-        return math.floor(v9 / v4 * 16777215), v7
-    end
-    local function GetClosestTarget()
-        local char = LocalPlayer.Character
-        local root = char and char:FindFirstChild("HumanoidRootPart")
-        if not root then return nil end
-        local closest, dist = nil, math.huge
-        local myPos = root.Position
-        if _G.DGM_Mobs then
-            local enemiesFolder = workspace:FindFirstChild("Enemies")
-            if enemiesFolder then
-                for _, enemy in enemiesFolder:GetChildren() do
-                    local eHum = enemy:FindFirstChildOfClass("Humanoid")
-                    local eRoot = enemy:FindFirstChild("HumanoidRootPart")
-                    if eHum and eHum.Health > 0 and eRoot then
-                        local d = (eRoot.Position - myPos).Magnitude
-                        if d < dist then dist = d; closest = eRoot end
-                    end
-                end
-            end
-        end
-        if _G.DGM_Players then
-            for _, player in pairs(Players:GetPlayers()) do
-                if player ~= LocalPlayer and player.Character then
-                    local pHum = player.Character:FindFirstChildOfClass("Humanoid")
-                    local pRoot = player.Character:FindFirstChild("HumanoidRootPart")
-                    if pHum and pHum.Health > 0 and pRoot then
-                        local d = (pRoot.Position - myPos).Magnitude
-                        if d < dist then dist = d; closest = pRoot end
-                    end
-                end
-            end
-        end
-        return closest
-    end
-    while true do
-        local iv = tonumber(_G.DGM_Interval) or 0.085
-        if iv < 0 then iv = 0 end
-        if iv > 1 then iv = 1 end
-        task.wait(iv)
-        if not _G.DGM_Main then continue end
-        pcall(function()
-            local char = LocalPlayer.Character
-            local tool = char and char:FindFirstChildOfClass("Tool")
-            if not tool or tool.ToolTip ~= "Gun" then return end
-            local targetPart = GetClosestTarget()
-            if not targetPart then return end
-            local valCode, valCount = GetNextValidator()
-            if valCode ~= 0 then Validator2:FireServer(valCode, valCount) end
-            tool:SetAttribute("LocalOverheat", 0)
-            tool:SetAttribute("LocalTotalShots", (tool:GetAttribute("LocalTotalShots") or 0) + 1)
-            ShootGunEvent:FireServer(targetPart.Position, { targetPart })
-        end)
     end
 end)
