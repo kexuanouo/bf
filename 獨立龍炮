@@ -1,0 +1,357 @@
+-- ============================================================
+-- 龍炮 m1 獨立版（從 人擠人.lua 抽出）
+-- 開關：主開關 / 打玩家 / 打怪物
+-- 執行後左上角出現小視窗，點整列切換開關，拖標題列可移動
+-- ============================================================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+-- 開關狀態（獨立命名，不跟 人擠人.lua 的 _G.G_* 互相干擾）
+_G.DGM_Main    = _G.DGM_Main or false          -- 主開關：沒開就完全不開火
+_G.DGM_Players = _G.DGM_Players ~= false       -- 打玩家（預設開）
+_G.DGM_Mobs    = _G.DGM_Mobs ~= false          -- 打怪物（預設開）
+_G.DGM_Interval = _G.DGM_Interval or 0.085     -- 射速間隔（秒），範圍 0~1，0 最快
+
+-- ============================================================
+-- UI
+-- ============================================================
+local function buildUI()
+    local parent
+    pcall(function()
+        parent = (gethui and gethui()) or game:GetService("CoreGui")
+    end)
+    if not parent then
+        parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "DragonGunM1UI"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = parent
+
+    local win = Instance.new("Frame")
+    win.Name = "Window"
+    win.Size = UDim2.fromOffset(230, 200)
+    win.Position = UDim2.new(0, 40, 0, 40)
+    win.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+    win.BorderSizePixel = 0
+    win.Active = true
+    win.ClipsDescendants = true
+    win.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = win
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(60, 60, 72)
+    stroke.Thickness = 1
+    stroke.Parent = win
+
+    -- 標題列
+    local title = Instance.new("Frame")
+    title.Name = "TitleBar"
+    title.Size = UDim2.new(1, 0, 0, 34)
+    title.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
+    title.BorderSizePixel = 0
+    title.Parent = win
+
+    local titleText = Instance.new("TextLabel")
+    titleText.Size = UDim2.new(1, -16, 1, 0)
+    titleText.Position = UDim2.new(0, 12, 0, 0)
+    titleText.BackgroundTransparency = 1
+    titleText.Font = Enum.Font.SourceSansBold
+    titleText.TextSize = 15
+    titleText.TextColor3 = Color3.fromRGB(235, 235, 240)
+    titleText.TextXAlignment = Enum.TextXAlignment.Left
+    titleText.Text = "龍炮 m1"
+    titleText.Parent = title
+
+    -- 拖曳
+    local dragging = false
+    local dragStart, startPos
+    title.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = win.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+
+    -- 一列開關
+    local function addRow(y, label, getter, setter)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -20, 0, 32)
+        row.Position = UDim2.new(0, 10, 0, y)
+        row.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+        row.BorderSizePixel = 0
+        row.Parent = win
+
+        local rc = Instance.new("UICorner")
+        rc.CornerRadius = UDim.new(0, 6)
+        rc.Parent = row
+
+        local txt = Instance.new("TextLabel")
+        txt.Size = UDim2.new(1, -64, 1, 0)
+        txt.Position = UDim2.new(0, 10, 0, 0)
+        txt.BackgroundTransparency = 1
+        txt.Font = Enum.Font.SourceSans
+        txt.TextSize = 14
+        txt.TextColor3 = Color3.fromRGB(220, 220, 228)
+        txt.TextXAlignment = Enum.TextXAlignment.Left
+        txt.Text = label
+        txt.Parent = row
+
+        local pill = Instance.new("Frame")
+        pill.Size = UDim2.fromOffset(40, 20)
+        pill.Position = UDim2.new(1, -50, 0.5, -10)
+        pill.BackgroundColor3 = Color3.fromRGB(63, 63, 70)
+        pill.BorderSizePixel = 0
+        pill.Parent = row
+
+        local pc = Instance.new("UICorner")
+        pc.CornerRadius = UDim.new(1, 0)
+        pc.Parent = pill
+
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.fromOffset(16, 16)
+        knob.Position = UDim2.new(0, 2, 0.5, -8)
+        knob.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
+        knob.BorderSizePixel = 0
+        knob.Parent = pill
+
+        local kc = Instance.new("UICorner")
+        kc.CornerRadius = UDim.new(1, 0)
+        kc.Parent = knob
+
+        local function refresh()
+            local on = getter()
+            pill.BackgroundColor3 = on and Color3.fromRGB(34, 197, 94) or Color3.fromRGB(63, 63, 70)
+            knob.Position = on and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+        end
+
+        row.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                setter(not getter())
+                refresh()
+            end
+        end)
+
+        refresh()
+    end
+
+    addRow(42,  "主開關", function() return _G.DGM_Main end,    function(v) _G.DGM_Main = v end)
+    addRow(78,  "打玩家", function() return _G.DGM_Players end, function(v) _G.DGM_Players = v end)
+    addRow(114, "打怪物", function() return _G.DGM_Mobs end,    function(v) _G.DGM_Mobs = v end)
+
+    -- 射速滑桿（間隔秒數，0~1）
+    local rateLabel = Instance.new("TextLabel")
+    rateLabel.Size = UDim2.new(0, 140, 0, 18)
+    rateLabel.Position = UDim2.new(0, 10, 0, 154)
+    rateLabel.BackgroundTransparency = 1
+    rateLabel.Font = Enum.Font.SourceSans
+    rateLabel.TextSize = 13
+    rateLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+    rateLabel.TextXAlignment = Enum.TextXAlignment.Left
+    rateLabel.Text = "射速間隔（秒）"
+    rateLabel.Parent = win
+
+    local rateValue = Instance.new("TextLabel")
+    rateValue.Size = UDim2.new(0, 80, 0, 18)
+    rateValue.AnchorPoint = Vector2.new(1, 0)
+    rateValue.Position = UDim2.new(1, -10, 0, 154)
+    rateValue.BackgroundTransparency = 1
+    rateValue.Font = Enum.Font.SourceSansBold
+    rateValue.TextSize = 13
+    rateValue.TextColor3 = Color3.fromRGB(235, 235, 240)
+    rateValue.TextXAlignment = Enum.TextXAlignment.Right
+    rateValue.Text = "0.085"
+    rateValue.Parent = win
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, -20, 0, 6)
+    track.Position = UDim2.new(0, 10, 0, 180)
+    track.BackgroundColor3 = Color3.fromRGB(63, 63, 70)
+    track.BorderSizePixel = 0
+    track.Parent = win
+
+    local tc = Instance.new("UICorner")
+    tc.CornerRadius = UDim.new(1, 0)
+    tc.Parent = track
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(0, 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(34, 197, 94)
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+
+    local fc = Instance.new("UICorner")
+    fc.CornerRadius = UDim.new(1, 0)
+    fc.Parent = fill
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(14, 14)
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Position = UDim2.new(0, 0, 0.5, 0)
+    knob.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+
+    local kc = Instance.new("UICorner")
+    kc.CornerRadius = UDim.new(1, 0)
+    kc.Parent = knob
+
+    local function setRate(v)
+        v = math.clamp(v, 0, 1)
+        _G.DGM_Interval = v
+        fill.Size = UDim2.new(v, 0, 1, 0)
+        knob.Position = UDim2.new(v, 0, 0.5, 0)
+        rateValue.Text = string.format("%.3f", v)
+    end
+    setRate(_G.DGM_Interval)
+
+    local sliding = false
+    local function updateFromX(x)
+        local w = track.AbsoluteSize.X
+        if w <= 0 then return end
+        setRate((x - track.AbsolutePosition.X) / w)
+    end
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliding = true
+            updateFromX(input.Position.X)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            updateFromX(input.Position.X)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliding = false
+        end
+    end)
+end
+
+local ok, err = pcall(buildUI)
+if not ok then
+    warn("[龍炮m1] UI 建立失敗: " .. tostring(err))
+end
+
+-- ============================================================
+-- 攻擊邏輯（原樣搬自 人擠人.lua 的「枪械 m1」區塊）
+-- ============================================================
+task.spawn(function()
+    local Modules = ReplicatedStorage:WaitForChild("Modules")
+    local DragonNet = Modules:WaitForChild("Net")
+    local ShootGunEvent = DragonNet:WaitForChild("RE/ShootGunEvent")
+    local Validator2 = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Validator2")
+    local getupval = debug.getupvalue or getupvalue
+    local setupval = debug.setupvalue or setupvalue
+    local getupvals = debug.getupvalues or getupvalues
+    local ShootFunction
+    local V_Idx = { v26 = 12, v22 = 13, v25 = 14, v21 = 15, v23 = 16, v24 = 17, v27 = 18 }
+    local function InitDragonGun()
+        local success, result = pcall(require, ReplicatedStorage:WaitForChild("Controllers"):WaitForChild("CombatController"))
+        if success and type(result) == "table" and result.Attack then ShootFunction = getupval(result.Attack, 9) end
+    end
+    local function GetNextValidator()
+        if not ShootFunction then InitDragonGun() end
+        if not ShootFunction then return 0, 0 end
+        local upvals = getupvals(ShootFunction)
+        if not upvals then return 0, 0 end
+        if upvals[V_Idx.v21] ~= 727595 then
+            for i, v in pairs(upvals) do
+                if v == 727595 then
+                    local offset = i - 15
+                    V_Idx.v21 = i; V_Idx.v22 = 13 + offset; V_Idx.v23 = 16 + offset; V_Idx.v24 = 17 + offset
+                    V_Idx.v26 = 12 + offset; V_Idx.v25 = 14 + offset; V_Idx.v27 = 18 + offset
+                    break
+                end
+            end
+        end
+        local v1 = getupval(ShootFunction, V_Idx.v21)
+        local v2 = getupval(ShootFunction, V_Idx.v22)
+        local v3 = getupval(ShootFunction, V_Idx.v23)
+        local v4 = getupval(ShootFunction, V_Idx.v24)
+        local v5 = getupval(ShootFunction, V_Idx.v25)
+        local v6 = getupval(ShootFunction, V_Idx.v26)
+        local v7 = getupval(ShootFunction, V_Idx.v27)
+        if not (v1 and v2 and v3 and v4 and v5 and v6 and v7) then return 0, 0 end
+        local v8 = v6 * v2
+        local v9 = (v5 * v2 + v6 * v1) % v3
+        v9 = (v9 * v3 + v8) % v4
+        v5 = math.floor(v9 / v3)
+        v6 = v9 - v5 * v3
+        v7 = v7 + 1
+        setupval(ShootFunction, V_Idx.v25, v5); setupval(ShootFunction, V_Idx.v26, v6); setupval(ShootFunction, V_Idx.v27, v7)
+        return math.floor(v9 / v4 * 16777215), v7
+    end
+    local function GetClosestTarget()
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then return nil end
+        local closest, dist = nil, math.huge
+        local myPos = root.Position
+        if _G.DGM_Mobs then
+            local enemiesFolder = workspace:FindFirstChild("Enemies")
+            if enemiesFolder then
+                for _, enemy in enemiesFolder:GetChildren() do
+                    local eHum = enemy:FindFirstChildOfClass("Humanoid")
+                    local eRoot = enemy:FindFirstChild("HumanoidRootPart")
+                    if eHum and eHum.Health > 0 and eRoot then
+                        local d = (eRoot.Position - myPos).Magnitude
+                        if d < dist then dist = d; closest = eRoot end
+                    end
+                end
+            end
+        end
+        if _G.DGM_Players then
+            for _, player in pairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer and player.Character then
+                    local pHum = player.Character:FindFirstChildOfClass("Humanoid")
+                    local pRoot = player.Character:FindFirstChild("HumanoidRootPart")
+                    if pHum and pHum.Health > 0 and pRoot then
+                        local d = (pRoot.Position - myPos).Magnitude
+                        if d < dist then dist = d; closest = pRoot end
+                    end
+                end
+            end
+        end
+        return closest
+    end
+    while true do
+        local iv = tonumber(_G.DGM_Interval) or 0.085
+        if iv < 0 then iv = 0 end
+        if iv > 1 then iv = 1 end
+        task.wait(iv)
+        if not _G.DGM_Main then continue end
+        pcall(function()
+            local char = LocalPlayer.Character
+            local tool = char and char:FindFirstChildOfClass("Tool")
+            if not tool or tool.ToolTip ~= "Gun" then return end
+            local targetPart = GetClosestTarget()
+            if not targetPart then return end
+            local valCode, valCount = GetNextValidator()
+            if valCode ~= 0 then Validator2:FireServer(valCode, valCount) end
+            tool:SetAttribute("LocalOverheat", 0)
+            tool:SetAttribute("LocalTotalShots", (tool:GetAttribute("LocalTotalShots") or 0) + 1)
+            ShootGunEvent:FireServer(targetPart.Position, { targetPart })
+        end)
+    end
+end)
