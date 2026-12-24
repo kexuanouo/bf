@@ -1,18 +1,21 @@
 --[[
-    Dragonstorm Standalone Controller
-    Extracted from Quantum Onyx (quantum_readable.lua)
-    Self-contained Luau script + standalone ScreenGui (no external HttpGet dependencies)
+    Dragonstorm Standalone Controller — UI from the previous script,
+    Dragonstorm M1 firing logic from IrukaHub (irukahub_luraph_v15.lua).
 
-    Features:
+    UI (unchanged):
       - Auto Attack Gun (Toggle)
-      - Attack Delay (Slider 0.01s - 1.00s, controls real firing interval)
+      - Attack Delay (Slider 0.00s - 1.00s, default 0 = fires every tick)
       - Dragonstorm Mode (Spread Damage / Single Damage)
-      - Gun Shoot Amount (Slider 1 - 10 shots per cycle)
-      - Attack mobs (Toggle)
-      - Attack players (Toggle)
-      - Attack SeaBeasts / Boats (Toggle)
-        SeaBeasts targeted via workspace.SeaBeasts; every SeaBeast part
-        (RootPart / seabeast / hair) receives ShootGunEvent packets.
+      - Gun Shoot Amount removed: fixed to 1 shot per cycle
+      - Attack mobs / Attack players / Attack SeaBeasts / Boats (Toggles)
+      - SeaBeasts target: RootPart → seabeast → hair (workspace.SeaBeasts)
+
+    Firing logic (IrukaHub 龍炮M1 block):
+      - scan CombatController.Attack upvalues for the gun-validator function
+        (anchor 727595 = DRAGON_MAGIC), locate the 7 LCG slots
+      - each shot: advance LCG → Validator2:FireServer(token, count)
+                   → ShootGunEvent:FireServer(pos, {part})
+      - remotes are re-acquired when the server rebuilds them
 ]]
 
 local clonerefFn = cloneref or function(obj)
@@ -28,6 +31,10 @@ local setupvalueFn = setupvalue or (debug and debug.setupvalue)
 local env = getgenvFn()
 if env.DragonstormStandalone and type(env.DragonstormStandalone.Destroy) == "function" then
     pcall(env.DragonstormStandalone.Destroy)
+end
+-- 同時關掉之前單獨載入的 Iruka 版，避免兩個腳本同時送包
+if env.DragonstormM1Iruka and type(env.DragonstormM1Iruka.Destroy) == "function" then
+    pcall(env.DragonstormM1Iruka.Destroy)
 end
 
 local Players = clonerefFn(game:GetService("Players"))
@@ -137,9 +144,8 @@ end
 -- User-configurable settings (matching Quantum Onyx defaults)
 local Settings = {
     AutoAttackGun = true,
-    AttackDelay = 0.08, -- 0.01..1.00 seconds between attack cycles
+    AttackDelay = 0, -- 0..1.00 seconds between attack cycles (0 = 每個 tick 都射)
     DragonstormMode = "Spread Damage", -- "Spread Damage" | "Single Damage"
-    ShootAmount = 1, -- 1..10
     attackmobs = true,
     attackplayers = true,
     AttackSeaBeasts = true,
@@ -150,14 +156,16 @@ local AttackState = {
     LastAttack = 0,
     CurrentTarget = nil,
     Hits = {},
+    SendCursor = 0, -- 散彈模式輪流從哪個目標開始送
+    LastCollectAt = 0, -- 上次收集目標的時間（快取用）
     GunIndices = nil,
     ShootController = nil,
     OverheatData = {
         Dragonstorm = {
             MaxOverheat = 3,
-            Cooldown = 0.04,
+            Cooldown = 0,
             TotalOverheat = 0,
-            Distance = 650,
+            Distance = 500,
             Shooting = false,
         },
     },
@@ -351,6 +359,160 @@ local function fireGunValidator()
             AttackState.GunValidator:FireServer(token, count)
         end
     end)
+end
+
+-- ============================================================================
+--  IrukaHub 龍炮 M1 射擊邏輯（從 irukahub_luraph_v15.lua 提取）
+--    · 掃描 CombatController.Attack 的 upvalue，找含有 727595 的射擊驗證函式
+--    · 每次射擊：推進 LCG 七個槽位 → Validator2 → ShootGunEvent
+-- ============================================================================
+local DRAGON_MAGIC = 727595
+local Iruka = { func = nil, ready = false, slots = nil }
+
+local function readAllUp(fn)
+    if not fn then return nil end
+    if getupvaluesFn then
+        local ok, list = pcall(getupvaluesFn, fn)
+        if ok and type(list) == "table" then return list end
+    end
+    if not getupvalueFn then return nil end
+    local list, last = {}, 0
+    for i = 1, 64 do
+        local ok, value = pcall(getupvalueFn, fn, i)
+        if not ok then break end
+        if value ~= nil then
+            list[i] = value
+            last = i
+        end
+    end
+    if last == 0 then return nil end
+    return list
+end
+
+local function readUp(fn, index)
+    if not fn then return nil end
+    if getupvalueFn then
+        local ok, value = pcall(getupvalueFn, fn, index)
+        if ok then return value end
+    end
+    local list = readAllUp(fn)
+    return list and list[index]
+end
+
+local function writeUp(fn, index, value)
+    if not fn or not setupvalueFn then return false end
+    return pcall(setupvalueFn, fn, index, value)
+end
+
+local function findUpSlot(fn, wanted)
+    local list = readAllUp(fn)
+    for i = 1, 100 do
+        local value = list and list[i] or readUp(fn, i)
+        if value == wanted then return i end
+    end
+    return nil
+end
+
+local function initIruka()
+    if Iruka.ready and Iruka.func then
+        return true
+    end
+    pcall(function()
+        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+        local combat = controllers and controllers:FindFirstChild("CombatController")
+        if not combat then return end
+        local loaded, module = pcall(require, combat)
+        if not loaded or type(module) ~= "table" then return end
+        local attack = module.Attack
+        if type(attack) ~= "function" then return end
+
+        local list = readAllUp(attack)
+        for i = 1, 100 do
+            local candidate = list and list[i] or readUp(attack, i)
+            if type(candidate) == "function" then
+                local anchor = findUpSlot(candidate, DRAGON_MAGIC)
+                if anchor then
+                    Iruka.func = candidate
+                    Iruka.slots = {
+                        k25 = anchor - 3, k21 = anchor - 2, k24 = anchor - 1,
+                        k20 = anchor, k22 = anchor + 1, k23 = anchor + 2, k26 = anchor + 3,
+                    }
+                    return
+                end
+            end
+        end
+
+        -- fallback: the slot layout the guitar validator uses
+        local fallback = readUp(attack, 9)
+        if type(fallback) == "function" then
+            local anchor = findUpSlot(fallback, DRAGON_MAGIC)
+            if anchor then
+                Iruka.func = fallback
+                Iruka.slots = {
+                    k25 = anchor - 3, k21 = anchor - 2, k24 = anchor - 1,
+                    k20 = anchor, k22 = anchor + 1, k23 = anchor + 2, k26 = anchor + 3,
+                }
+            end
+        end
+    end)
+    Iruka.ready = Iruka.func ~= nil
+    if not Iruka.ready then
+        warn("[龍炮M1] 找不到射擊驗證函式 (IrukaHub upvalue 掃描失敗)")
+    end
+    return Iruka.ready
+end
+
+local function acquireRemotesIruka()
+    -- server rebuilds Modules/Net and Remotes/Validator2 now and then
+    if AttackState.ShootGun and AttackState.ShootGun.Parent == nil then
+        AttackState.ShootGun = nil
+    end
+    if AttackState.GunValidator and AttackState.GunValidator.Parent == nil then
+        AttackState.GunValidator = nil
+    end
+    if not AttackState.ShootGun then
+        local modules = ReplicatedStorage:FindFirstChild("Modules")
+        local net = modules and modules:FindFirstChild("Net")
+        AttackState.ShootGun = net and net:FindFirstChild("RE/ShootGunEvent")
+        if not AttackState.ShootGun and NetModule then
+            local ok, remote = pcall(function()
+                return NetModule:RemoteEvent("ShootGunEvent")
+            end)
+            if ok then AttackState.ShootGun = remote end
+        end
+    end
+    if not AttackState.GunValidator then
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        AttackState.GunValidator = remotes and remotes:FindFirstChild("Validator2")
+    end
+    return AttackState.ShootGun ~= nil and AttackState.GunValidator ~= nil
+end
+
+-- IrukaHub fireShot: advance LCG → Validator2 → ShootGunEvent
+local function fireShot(position, hitPart)
+    if not (Iruka.ready and Iruka.func and AttackState.ShootGun and AttackState.GunValidator) then
+        return false
+    end
+    local f = Iruka.func
+    local s = Iruka.slots
+    local u20, u21, u22 = readUp(f, s.k20), readUp(f, s.k21), readUp(f, s.k22)
+    local u23, u24, u25, u26 = readUp(f, s.k23), readUp(f, s.k24), readUp(f, s.k25), readUp(f, s.k26)
+    if not (u20 and u21 and u22 and u23 and u24 and u25 and u26) then
+        Iruka.ready = false -- slots moved: re-init next time
+        return false
+    end
+    local carry = u25 * u21
+    local state = (u24 * u21 + u25 * u20) % u22
+    state = (state * u22 + carry) % u23
+    u24 = math.floor(state / u22)
+    u25 = state - u24 * u22
+    u26 = u26 + 1
+    writeUp(f, s.k24, u24)
+    writeUp(f, s.k25, u25)
+    writeUp(f, s.k26, u26)
+    AttackState.GunValidator:FireServer(math.floor(state / u23 * 16777215), u26)
+    AttackState.ShootGun:FireServer(position, { hitPart })
+    return true
 end
 
 local function resolveTargetPart(target)
@@ -603,9 +765,16 @@ local function shootGun(tool)
     StatusInfo.ToolName = name
 
     if name == "Dragonstorm" or AttackState.ShootStyles[name] == "Overheat" then
-        tool:SetAttribute("IsReloading_Client", false)
-        tool:SetAttribute("LocalShotsLeft", 100)
-        tool:SetAttribute("LocalOverheat", 0)
+        -- 只在需要時才寫屬性，避免高攻速時每秒產生上百次屬性同步
+        if tool:GetAttribute("IsReloading_Client") ~= false then
+            tool:SetAttribute("IsReloading_Client", false)
+        end
+        if tool:GetAttribute("LocalShotsLeft") ~= 100 then
+            tool:SetAttribute("LocalShotsLeft", 100)
+        end
+        if tool:GetAttribute("LocalOverheat") ~= 0 then
+            tool:SetAttribute("LocalOverheat", 0)
+        end
     end
 
     if AttackState.GunDebounce > tick() then
@@ -614,15 +783,20 @@ local function shootGun(tool)
 
     local playerPos = root.Position
     local shootType = AttackState.ShootStyles[name] or "Normal"
-    local shootAmount = math.clamp(math.floor(tonumber(Settings.ShootAmount) or 1), 1, 10)
-    local attackDelay = math.clamp(tonumber(Settings.AttackDelay) or 0.08, 0.01, 1.0)
+    local shootAmount = 1 -- 固定每次 1 發（Gun Shoot Amount 已移除）
+    local attackDelay = math.clamp(tonumber(Settings.AttackDelay) or 0, 0, 1.0)
 
     if name == "Dragonstorm" or AttackState.ShootStyles[name] == "Overheat" then
         local isSingleMode = string.find(tostring(Settings.DragonstormMode or "Spread Damage"), "Single") ~= nil
         local configuredDist = AttackState.OverheatData[name] and AttackState.OverheatData[name].Distance or 400
         local range = math.max(400, configuredDist)
 
-        collectGunHits(range, true)
+        -- 目標清單快取 0.12 秒，避免 0.01 秒攻速時每秒重掃 60 次整個資料夾
+        local nowT = tick()
+        if (nowT - (AttackState.LastCollectAt or 0)) >= 0.12 or #AttackState.Hits == 0 then
+            collectGunHits(range, true)
+            AttackState.LastCollectAt = nowT
+        end
 
         local currentTarget = AttackState.CurrentTarget
         if currentTarget and typeof(currentTarget) == "Instance" and currentTarget:IsDescendantOf(Workspace) then
@@ -663,13 +837,23 @@ local function shootGun(tool)
                 return
             end
 
-            tool:SetAttribute("LocalTotalShots", (tool:GetAttribute("LocalTotalShots") or 0) + shootAmount)
-            fireGunValidator()
+            -- IrukaHub 射擊邏輯（每發：推進 LCG → Validator2 → ShootGunEvent）
+            if not acquireRemotesIruka() or not initIruka() then
+                StatusInfo.State = "Iruka 驗證器未就緒"
+                return
+            end
 
-            if AttackState.ShootGun then
-                for _ = 1, shootAmount do
-                    AttackState.ShootGun:FireServer(targetPos, { targetPart })
+            local fired = 0
+            for _ = 1, shootAmount do
+                if fireShot(targetPos, targetPart) then
+                    fired = fired + 1
+                else
+                    break
                 end
+            end
+            if fired == 0 then
+                StatusInfo.State = "開火失敗 (Iruka upvalue 槽位變動)"
+                return
             end
             StatusInfo.State = "Firing (Single)"
             return
@@ -705,15 +889,29 @@ local function shootGun(tool)
                 return
             end
 
-            tool:SetAttribute("LocalTotalShots", (tool:GetAttribute("LocalTotalShots") or 0) + (#spreadTargets * shootAmount))
-            fireGunValidator()
+            -- 輪流送：每個 cycle 從不同目標開始，平均分配給所有目標
+            local targetCount = #spreadTargets
+            local totalShots = targetCount * shootAmount
 
-            if AttackState.ShootGun then
-                for _ = 1, shootAmount do
-                    for _, part in ipairs(spreadTargets) do
-                        AttackState.ShootGun:FireServer(part.Position, { part })
-                    end
+            -- IrukaHub 射擊邏輯（每發：推進 LCG → Validator2 → ShootGunEvent）
+            if not acquireRemotesIruka() or not initIruka() then
+                StatusInfo.State = "Iruka 驗證器未就緒"
+                return
+            end
+
+            local fired = 0
+            for _ = 1, totalShots do
+                AttackState.SendCursor = ((AttackState.SendCursor or 0) % targetCount) + 1
+                local part = spreadTargets[AttackState.SendCursor]
+                if fireShot(part.Position, part) then
+                    fired = fired + 1
+                else
+                    break
                 end
+            end
+            if fired == 0 then
+                StatusInfo.State = "開火失敗 (Iruka upvalue 槽位變動)"
+                return
             end
             StatusInfo.State = "Firing (Spread)"
             return
@@ -775,7 +973,7 @@ local function attackStep()
         return
     end
 
-    local attackDelay = math.clamp(tonumber(Settings.AttackDelay) or 0.08, 0.01, 1.0)
+    local attackDelay = math.clamp(tonumber(Settings.AttackDelay) or 0, 0, 1.0)
     local now = tick()
     if now - AttackState.LastAttack < attackDelay then
         return
@@ -1410,10 +1608,13 @@ local function buildUI()
     createSliderControl(
         "Attack Delay",
         "AttackDelay",
-        0.01,
+        0,
         1.00,
         0.01,
         function(val)
+            if val <= 0 then
+                return "No extra delay: fires every tick"
+            end
             return string.format("Cycle interval: %.2fs (~%.1f cycles/s)", val, 1 / math.max(0.01, val))
         end,
         function(val)
@@ -1426,7 +1627,7 @@ local function buildUI()
         { "Spread Damage", "Single Damage" },
         "Choose between Spread Damage or Single Damage for Dragonstorm gun"
     )
-    createSliderControl("Gun Shoot Amount", "ShootAmount", 1, 10, 1, "Number of shots to fire per attack cycle")
+    -- Gun Shoot Amount 已移除：固定每次 1 發
     createToggleControl("Attack mobs", "attackmobs", "Target NPC enemies within range")
     createToggleControl("Attack players", "attackplayers", "Target enemy players (when PvP enabled)")
     createToggleControl("Attack SeaBeasts / Boats", "AttackSeaBeasts", "SeaBeasts (RootPart/seabeast/hair) + enemy ships")
@@ -1519,7 +1720,10 @@ env.DragonstormStandalone = {
     Settings = Settings,
     AttackState = AttackState,
     ShootGun = shootGun,
-    -- 方便除錯/測試海獸目標
+    -- IrukaHub 驗證器狀態 / 除錯
+    Iruka = Iruka,
+    initIruka = initIruka,
+    fireShot = fireShot,
     getSeaBeastHitParts = getSeaBeastHitParts,
     isSeaBeastModel = isSeaBeastModel,
     collectGunHits = collectGunHits,
@@ -1527,12 +1731,15 @@ env.DragonstormStandalone = {
     Destroy = destroyFn,
 }
 
+-- 先初始化 IrukaHub 的射擊驗證函式與 LCG 槽位
+initIruka()
+
 -- Main Auto Attack Gun loop (adapts polling to AttackDelay)
 task.spawn(function()
     while running do
         if Settings.AutoAttackGun then
             pcall(attackStep)
-            local delayVal = tonumber(Settings.AttackDelay) or 0.08
+            local delayVal = tonumber(Settings.AttackDelay) or 0
             if delayVal < 0.04 then
                 RunService.Heartbeat:Wait()
             else
