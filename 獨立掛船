@@ -1,0 +1,860 @@
+--!nocheck
+-- ============================================================
+--  船加速（獨立提取版）
+--  來源：rjr-loader.top/script/kaitunlevi
+--
+--  提取的原版邏輯：
+--    SailToCF       → 每幀 seat.MaxSpeed = Speed（舊版真 VehicleSeat 才有）
+--    SailBoatStream → 以 Speed (studs/s) 直接位移
+--    原版 UI        → 預設 180，範圍 50–500
+--
+--  新版 Blox Fruits 的船座："VehicleSeat" 是 Part，靠這三個屬性判斷：
+--    ServerSeatKind = "Vehicle"、ServerSeatRole = "Helm"、
+--    ServerSeatOccupant = 佔用者 UserId，且 Humanoid.SeatPart 會是 nil。
+--
+--  新版船是「伺服器模擬 + 客戶端預測」（Controllers.BoatController）：
+--    船的最終姿態由 Boats.writeMotorPose 寫進 ShipPoseMotor。
+--    本腳本攔截這個函式：
+--      · 每幀直接把水平位移設成「目標速度 × dt」，朝渲染後的船頭方向移動
+--      · 轉向率依加速倍率同步放大（轉彎半徑約不變，A/D 轉向一樣靈敏）
+--    等效於原版 SailBoatStream 的「按 Speed 直接位移」。
+--
+--  本腳本：坐上船駕駛座 → 開啟開關 → 按住 W（或手把 R2）前進即生效，
+--  A/D（或 ←/→）轉向會依加速倍率同步加快。
+--  另有「船高度」輸入 + 開關：開啟後把船的顯示高度 (Y) 固定在設定值
+--  （預設 100，範圍 30–500 studs）。
+--  關閉按鈕會還原 MaxSpeed、還原被攔截的函式並斷開全部連線
+-- ============================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local ENV = (getgenv and getgenv()) or _G
+
+-- 重複執行時先清掉舊實例
+if ENV.BoatSpeedStandalone and type(ENV.BoatSpeedStandalone.Destroy) == "function" then
+    pcall(ENV.BoatSpeedStandalone.Destroy)
+end
+
+local MIN_SPEED = 50
+local MAX_SPEED = 500
+local DEFAULT_SPEED = 180
+local MIN_HEIGHT = 30
+local MAX_HEIGHT = 500
+local DEFAULT_HEIGHT = 100
+
+local STATE = {
+    enabled = true,
+    speed = DEFAULT_SPEED,
+    heightEnabled = false,
+    height = DEFAULT_HEIGHT,
+    destroyed = false,
+    gui = nil,
+    ui = nil,
+    conns = {},
+    seatOriginal = setmetatable({}, { __mode = "k" }), -- seat -> 原始 MaxSpeed
+    activeSeat = nil,
+    nextStatusAt = 0,
+    boost = { boat = nil, offset = Vector3.zero, yaw = 0, power = 0, lastPos = nil, lastAt = nil, lastLook = nil },
+    patched = false,
+    patch = nil,
+}
+ENV.BoatSpeedStandalone = STATE
+
+local function addConn(signal, fn)
+    local conn = signal:Connect(fn)
+    STATE.conns[#STATE.conns + 1] = conn
+    return conn
+end
+
+-- 從一個部件往上找它在 workspace.Boats 裡所屬的船模型
+local function getBoatOfSeat(seat)
+    local node = seat and seat.Parent
+    while node and node ~= workspace do
+        if node.Parent and node.Parent.Name == "Boats" then
+            return node
+        end
+        node = node.Parent
+    end
+    return nil
+end
+
+-- 找目前所坐的船駕駛座
+-- 新版 Blox Fruits 的 "VehicleSeat" 其實是 Part：
+--   ServerSeatKind      = "Vehicle"
+--   ServerSeatRole      = "Helm"
+--   ServerSeatOccupant  = 目前佔用者的 UserId
+-- 此時 Humanoid.SeatPart 會是 nil（但 Humanoid 狀態是 Seated、Sit = true），
+-- 所以不能只靠 SeatPart 判斷。
+local function getDriverSeat()
+    local char = LocalPlayer.Character
+    if not char then
+        return nil
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        return nil
+    end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+
+    -- 1) 舊版真正的 VehicleSeat
+    local seatPart = hum.SeatPart
+    if seatPart and seatPart.Parent then
+        if seatPart:IsA("VehicleSeat") then
+            return seatPart
+        end
+        local boat = getBoatOfSeat(seatPart)
+        local vs = boat and boat:FindFirstChild("VehicleSeat", true)
+        if vs and vs:IsA("VehicleSeat") then
+            return vs
+        end
+    end
+
+    -- 2) 新版：名為 VehicleSeat 的 Part + ServerSeatOccupant
+    local seated = (hum.Sit or hum:GetState() == Enum.HumanoidStateType.Seated) and hrp ~= nil
+    local boats = workspace:FindFirstChild("Boats")
+    if not seated or not boats then
+        return nil
+    end
+
+    local myId = LocalPlayer.UserId
+    local myName = LocalPlayer.Name
+    for _, boat in ipairs(boats:GetChildren()) do
+        local helm = boat:FindFirstChild("VehicleSeat") or boat:FindFirstChild("VehicleSeat", true)
+        if helm and helm:IsA("BasePart") then
+            local role = helm:GetAttribute("ServerSeatRole")
+            local occ = helm:GetAttribute("ServerSeatOccupant")
+            local occupiedByMe = occ ~= nil
+                and (tonumber(occ) == myId or tostring(occ) == myName)
+            local sameBoat = (hrp.Position - helm.Position).Magnitude <= 25
+            if (role == nil or role == "Helm") and occupiedByMe and sameBoat then
+                return helm
+            end
+        end
+    end
+    return nil
+end
+
+local function restoreSeat(seat)
+    if not seat then
+        return
+    end
+    local original = STATE.seatOriginal[seat]
+    if original == nil then
+        return
+    end
+    STATE.seatOriginal[seat] = nil
+    pcall(function()
+        if seat.Parent then
+            seat.MaxSpeed = original
+        end
+    end)
+end
+
+-- ------------------------------------------------
+--  新版船加速
+--  新版 Blox Fruits 的船是「伺服器模擬 + 客戶端預測」：
+--    · 船的位置由 Poses.write → Boats.writeMotorPose 寫入 ShipPoseMotor
+--    · 伺服器用 BoatSnapshot 糾正客戶端的 Prediction（改預測狀態會被拉回）
+--  所以這裡不動預測狀態，而是在「寫入最終顯示姿態」那一步，
+--  依實測的自然前進速度，把不足的位移補到目標速度（客戶端位移）。
+--  原版 SailBoatStream 的「按 Speed 直接位移」就是這個思路。
+-- ------------------------------------------------
+
+local function getBoatThrottle()
+    local throttle = 0
+    local ok, sample = pcall(function()
+        local Input = require(game:GetService("ReplicatedStorage").Controllers.BoatController.Input)
+        return Input.sample()
+    end)
+    if ok and type(sample) == "table" then
+        throttle = tonumber(sample.throttle) or 0
+    end
+    if throttle <= 0 then
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up) then
+            throttle = 127
+        end
+    end
+    return throttle
+end
+
+local function flatUnit(v)
+    local flat = Vector3.new(v.X, 0, v.Z)
+    if flat.Magnitude < 0.001 then
+        return nil
+    end
+    return flat.Unit
+end
+
+local function pushPose(boat, pose)
+    local seat = STATE.activeSeat
+    local boatModel = seat and getBoatOfSeat(seat)
+    local model = boat and boat.model
+    if not (boatModel and model and boatModel == model) then
+        return pose
+    end
+    local b = STATE.boost
+    if b.boat ~= model then
+        b.boat = model
+        b.offset = Vector3.zero
+        b.yaw = 0
+        b.power = 0
+        b.lastPos = nil
+        b.lastAt = nil
+        b.lastLook = nil
+    end
+
+    local now = os.clock()
+    local basePos = pose.Position
+    local baseLook = pose.LookVector
+    local baseYawRate = 0
+    local baseDelta = nil
+    local dt = 0
+
+    if b.lastPos and b.lastAt and b.lastLook then
+        dt = now - b.lastAt
+        if dt > 0.0005 and dt < 0.25 then
+            baseDelta = basePos - b.lastPos
+            local prevFlat = flatUnit(b.lastLook)
+            local nowFlat = flatUnit(baseLook)
+            if prevFlat and nowFlat then
+                local cross = prevFlat.Z * nowFlat.X - prevFlat.X * nowFlat.Z
+                local dot = prevFlat.X * nowFlat.X + prevFlat.Z * nowFlat.Z
+                baseYawRate = math.atan2(cross, dot) / dt
+                if math.abs(baseYawRate) < 0.02 then
+                    baseYawRate = 0
+                end
+            end
+        else
+            dt = 0
+        end
+    end
+
+    local result
+
+    if dt > 0 then
+        local throttle = getBoatThrottle()
+        local forwardFlat = flatUnit(baseLook)
+        local actual = 0
+        if forwardFlat and baseDelta then
+            actual = Vector3.new(baseDelta.X, 0, baseDelta.Z):Dot(forwardFlat) / dt
+        end
+
+        -- 加速功率平滑起步（約 0.2 秒）
+        if STATE.enabled and throttle > 0 and actual > 1 then
+            b.power = math.min(1, b.power + dt * 5)
+        else
+            b.power = 0
+        end
+        local extra = 0
+        if STATE.enabled and throttle > 0 and actual > 1 then
+            extra = math.max(0, STATE.speed - actual) * b.power
+        end
+
+        -- 轉向同步放大：速度加快幾倍、轉向率也放大幾倍 → 轉彎半徑約不變
+        if extra > 0 then
+            local ratio = math.clamp(extra / math.max(actual, 20), 0, 3)
+            local extraYawRate = math.clamp(baseYawRate * ratio, -2.0, 2.0)
+            b.yaw = b.yaw + extraYawRate * dt
+        end
+
+        local rendered = pose * CFrame.Angles(0, b.yaw, 0)
+
+        -- 直接指定本幀應有的水平位移：以「渲染後船頭方向」為準，速度 = 目標值
+        if extra > 0 and baseDelta then
+            local forward = flatUnit(rendered.LookVector)
+            if forward then
+                local want = forward * ((actual + extra) * dt)
+                b.offset = b.offset + (want - baseDelta)
+            end
+        end
+
+        b.lastPos = basePos
+        b.lastAt = now
+        b.lastLook = baseLook
+        result = rendered + b.offset
+    else
+        b.lastPos = basePos
+        b.lastAt = now
+        b.lastLook = baseLook
+        result = (pose * CFrame.Angles(0, b.yaw, 0)) + b.offset
+    end
+
+    -- 船高度開關：把最終顯示姿態的 Y 固定在設定值（保留水平位置與朝向）
+    if STATE.heightEnabled then
+        local p = result.Position
+        result = CFrame.new(p.X, STATE.height, p.Z) * result.Rotation
+    end
+    return result
+end
+
+local function installBoatPatch()
+    if STATE.patched then
+        return
+    end
+    local ok, Boats = pcall(function()
+        return require(game:GetService("ReplicatedStorage").Controllers.BoatController.Boats)
+    end)
+    if not ok or type(Boats) ~= "table" or type(Boats.writeMotorPose) ~= "function" then
+        return
+    end
+    local original = Boats.writeMotorPose
+    local wrapper = function(boat, pose, force)
+        if not force then
+            local ok2, patched = pcall(pushPose, boat, pose)
+            if ok2 and patched then
+                pose = patched
+            end
+        end
+        return original(boat, pose, force)
+    end
+    Boats.writeMotorPose = wrapper
+    STATE.patch = { module = Boats, original = original, wrapper = wrapper }
+    STATE.patched = true
+end
+
+-- ============================================================
+--  UI
+-- ============================================================
+
+local function makeCorner(parent, radius)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius or 8)
+    corner.Parent = parent
+    return corner
+end
+
+local function makeLabel(parent, props)
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13
+    label.TextColor3 = Color3.fromRGB(170, 180, 200)
+    label.Text = ""
+    for k, v in pairs(props) do
+        if k ~= "Parent" then
+            label[k] = v
+        end
+    end
+    label.Parent = parent
+    return label
+end
+
+local function buildUI()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "BoatSpeedStandaloneUI"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    STATE.gui = gui
+
+    local panel = Instance.new("Frame")
+    panel.Name = "Panel"
+    panel.AnchorPoint = Vector2.new(0.5, 0.5)
+    panel.Position = UDim2.new(0.5, 0, 0.38, 0)
+    panel.Size = UDim2.fromOffset(286, 336)
+    panel.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+    panel.BorderSizePixel = 0
+    panel.Parent = gui
+    makeCorner(panel, 12)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(72, 86, 122)
+    stroke.Thickness = 1
+    stroke.Transparency = 0.35
+    stroke.Parent = panel
+
+    -- 標題列（可拖動）
+    local titleBar = Instance.new("Frame")
+    titleBar.Name = "TitleBar"
+    titleBar.Size = UDim2.new(1, 0, 0, 40)
+    titleBar.BackgroundColor3 = Color3.fromRGB(28, 34, 54)
+    titleBar.BorderSizePixel = 0
+    titleBar.Parent = panel
+    makeCorner(titleBar, 12)
+
+    local titleFix = Instance.new("Frame")
+    titleFix.Size = UDim2.new(1, 0, 0, 12)
+    titleFix.Position = UDim2.new(0, 0, 1, -12)
+    titleFix.BackgroundColor3 = Color3.fromRGB(28, 34, 54)
+    titleFix.BorderSizePixel = 0
+    titleFix.Parent = titleBar
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.new(0, 14, 0, 0)
+    title.Size = UDim2.new(1, -28, 1, 0)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 16
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = Color3.fromRGB(235, 240, 250)
+    title.Text = "船加速 · 獨立版"
+    title.Parent = titleBar
+
+    -- 開關按鈕
+    local toggle = Instance.new("TextButton")
+    toggle.Name = "Toggle"
+    toggle.Position = UDim2.new(0, 14, 0, 50)
+    toggle.Size = UDim2.new(1, -28, 0, 42)
+    toggle.BackgroundColor3 = Color3.fromRGB(46, 160, 110)
+    toggle.BorderSizePixel = 0
+    toggle.AutoButtonColor = false
+    toggle.Font = Enum.Font.GothamBold
+    toggle.TextSize = 15
+    toggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+    toggle.Text = "加速船：開啟"
+    toggle.Parent = panel
+    makeCorner(toggle, 8)
+
+    makeLabel(panel, {
+        Position = UDim2.new(0, 16, 0, 102),
+        Size = UDim2.new(1, -32, 0, 18),
+        Text = "目標船速（50 – 500 studs/s）",
+        TextSize = 13,
+        TextColor3 = Color3.fromRGB(160, 170, 195),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+
+    local speedBox = Instance.new("TextBox")
+    speedBox.Name = "SpeedInput"
+    speedBox.Position = UDim2.new(0, 16, 0, 124)
+    speedBox.Size = UDim2.new(0, 150, 0, 36)
+    speedBox.BackgroundColor3 = Color3.fromRGB(32, 38, 58)
+    speedBox.BorderSizePixel = 0
+    speedBox.Font = Enum.Font.GothamBold
+    speedBox.TextSize = 15
+    speedBox.TextColor3 = Color3.fromRGB(235, 240, 250)
+    speedBox.PlaceholderText = "180"
+    speedBox.PlaceholderColor3 = Color3.fromRGB(110, 120, 140)
+    speedBox.Text = tostring(DEFAULT_SPEED)
+    speedBox.ClearTextOnFocus = false
+    speedBox.TextXAlignment = Enum.TextXAlignment.Center
+    speedBox.Parent = panel
+    makeCorner(speedBox, 8)
+
+    local apply = Instance.new("TextButton")
+    apply.Name = "Apply"
+    apply.Position = UDim2.new(0, 176, 0, 124)
+    apply.Size = UDim2.new(0, 94, 0, 36)
+    apply.BackgroundColor3 = Color3.fromRGB(52, 92, 170)
+    apply.BorderSizePixel = 0
+    apply.AutoButtonColor = false
+    apply.Font = Enum.Font.GothamBold
+    apply.TextSize = 14
+    apply.TextColor3 = Color3.fromRGB(255, 255, 255)
+    apply.Text = "套用"
+    apply.Parent = panel
+    makeCorner(apply, 8)
+
+    makeLabel(panel, {
+        Position = UDim2.new(0, 16, 0, 170),
+        Size = UDim2.new(1, -32, 0, 18),
+        Text = "船高度（30 – 500 studs）",
+        TextSize = 13,
+        TextColor3 = Color3.fromRGB(160, 170, 195),
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+
+    local heightBox = Instance.new("TextBox")
+    heightBox.Name = "HeightInput"
+    heightBox.Position = UDim2.new(0, 16, 0, 192)
+    heightBox.Size = UDim2.new(0, 150, 0, 36)
+    heightBox.BackgroundColor3 = Color3.fromRGB(32, 38, 58)
+    heightBox.BorderSizePixel = 0
+    heightBox.Font = Enum.Font.GothamBold
+    heightBox.TextSize = 15
+    heightBox.TextColor3 = Color3.fromRGB(235, 240, 250)
+    heightBox.PlaceholderText = "100"
+    heightBox.PlaceholderColor3 = Color3.fromRGB(110, 120, 140)
+    heightBox.Text = tostring(DEFAULT_HEIGHT)
+    heightBox.ClearTextOnFocus = false
+    heightBox.TextXAlignment = Enum.TextXAlignment.Center
+    heightBox.Parent = panel
+    makeCorner(heightBox, 8)
+
+    local heightToggle = Instance.new("TextButton")
+    heightToggle.Name = "HeightToggle"
+    heightToggle.Position = UDim2.new(0, 176, 0, 192)
+    heightToggle.Size = UDim2.new(0, 94, 0, 36)
+    heightToggle.BackgroundColor3 = Color3.fromRGB(72, 78, 95)
+    heightToggle.BorderSizePixel = 0
+    heightToggle.AutoButtonColor = false
+    heightToggle.Font = Enum.Font.GothamBold
+    heightToggle.TextSize = 14
+    heightToggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+    heightToggle.Text = "高度：關"
+    heightToggle.Parent = panel
+    makeCorner(heightToggle, 8)
+
+    local status = makeLabel(panel, {
+        Name = "Status",
+        Position = UDim2.new(0, 16, 0, 238),
+        Size = UDim2.new(1, -32, 0, 20),
+        Text = "狀態：等待上船…",
+        TextSize = 13,
+        TextColor3 = Color3.fromRGB(170, 180, 200),
+    })
+
+    makeLabel(panel, {
+        Position = UDim2.new(0, 16, 0, 260),
+        Size = UDim2.new(1, -32, 0, 16),
+        Text = "坐上船駕駛座，按住 W 前進（A/D 轉向同步加速）",
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(120, 130, 155),
+    })
+
+    local close = Instance.new("TextButton")
+    close.Name = "Close"
+    close.Position = UDim2.new(0, 14, 0, 284)
+    close.Size = UDim2.new(1, -28, 0, 38)
+    close.BackgroundColor3 = Color3.fromRGB(190, 56, 48)
+    close.BorderSizePixel = 0
+    close.AutoButtonColor = false
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 14
+    close.TextColor3 = Color3.fromRGB(255, 255, 255)
+    close.Text = "關閉腳本"
+    close.Parent = panel
+    makeCorner(close, 8)
+
+    -- 拖動
+    local dragging = false
+    local dragStart = nil
+    local startPos = nil
+
+    addConn(titleBar.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = panel.Position
+            addConn(input.Changed, function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    addConn(UserInputService.InputChanged, function(input)
+        if not dragging or not dragStart or not startPos then
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - dragStart
+            panel.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    return {
+        panel = panel,
+        toggle = toggle,
+        speedBox = speedBox,
+        apply = apply,
+        heightBox = heightBox,
+        heightToggle = heightToggle,
+        status = status,
+        close = close,
+    }
+end
+
+local ui = buildUI()
+STATE.ui = ui
+
+local function refreshToggleUI()
+    if not STATE.ui then
+        return
+    end
+    local btn = STATE.ui.toggle
+    if STATE.enabled then
+        btn.Text = "加速船：開啟"
+        btn.BackgroundColor3 = Color3.fromRGB(46, 160, 110)
+    else
+        btn.Text = "加速船：關閉"
+        btn.BackgroundColor3 = Color3.fromRGB(72, 78, 95)
+    end
+end
+
+local function refreshHeightUI()
+    if not STATE.ui then
+        return
+    end
+    local btn = STATE.ui.heightToggle
+    if STATE.heightEnabled then
+        btn.Text = "高度：開"
+        btn.BackgroundColor3 = Color3.fromRGB(46, 160, 110)
+    else
+        btn.Text = "高度：關"
+        btn.BackgroundColor3 = Color3.fromRGB(72, 78, 95)
+    end
+end
+
+local updateStatusLabel -- 先宣告，下面的 applySpeedInput 才能立即刷新狀態
+
+local function applySpeedInput(raw)
+    local text = tostring(raw or "")
+    local num = tonumber(text:match("-?%d+%.?%d*"))
+    if not num then
+        return false
+    end
+    local value = math.clamp(num, MIN_SPEED, MAX_SPEED)
+    STATE.speed = value
+    if STATE.ui then
+        STATE.ui.speedBox.Text = tostring(value)
+    end
+    if updateStatusLabel then
+        updateStatusLabel(getDriverSeat())
+    end
+    return true
+end
+
+local function applyHeightInput(raw)
+    local text = tostring(raw or "")
+    local num = tonumber(text:match("-?%d+%.?%d*"))
+    if not num then
+        return false
+    end
+    local value = math.clamp(num, MIN_HEIGHT, MAX_HEIGHT)
+    STATE.height = value
+    if STATE.ui then
+        STATE.ui.heightBox.Text = tostring(value)
+    end
+    if updateStatusLabel then
+        updateStatusLabel(getDriverSeat())
+    end
+    return true
+end
+
+local function setEnabled(value)
+    STATE.enabled = value and true or false
+    if not STATE.enabled and STATE.activeSeat then
+        restoreSeat(STATE.activeSeat)
+    end
+    refreshToggleUI()
+    if updateStatusLabel then
+        updateStatusLabel(getDriverSeat())
+    end
+end
+
+local function setHeightEnabled(value)
+    STATE.heightEnabled = value and true or false
+    refreshHeightUI()
+    if updateStatusLabel then
+        updateStatusLabel(getDriverSeat())
+    end
+end
+
+updateStatusLabel = function(seat)
+    if not STATE.ui then
+        return
+    end
+    local label = STATE.ui.status
+    if not seat then
+        label.Text = "狀態：未坐在船駕駛座"
+        label.TextColor3 = Color3.fromRGB(170, 180, 200)
+        return
+    end
+    local boat = getBoatOfSeat(seat)
+    local boatName = (boat and boat.Name) or "船"
+    local parts = {}
+    parts[#parts + 1] = STATE.enabled and ("加速 " .. tostring(STATE.speed)) or "加速關閉"
+    if STATE.heightEnabled then
+        parts[#parts + 1] = "高度 " .. tostring(STATE.height)
+    end
+    label.Text = string.format("狀態：已上船（%s）· %s", boatName, table.concat(parts, " · "))
+    label.TextColor3 = (STATE.enabled or STATE.heightEnabled)
+        and Color3.fromRGB(120, 220, 170)
+        or Color3.fromRGB(170, 180, 200)
+end
+
+local function resetPush()
+    local b = STATE.boost
+    b.boat = nil
+    b.offset = Vector3.zero
+    b.yaw = 0
+    b.power = 0
+    b.lastPos = nil
+    b.lastAt = nil
+    b.lastLook = nil
+end
+
+local function onHeartbeat()
+    if STATE.destroyed then
+        return
+    end
+
+    -- 開關關閉時仍要繼續追蹤座位，避免船在切換時瞬移回伺服器位置
+    local seat = getDriverSeat()
+
+    if STATE.activeSeat and STATE.activeSeat ~= seat then
+        restoreSeat(STATE.activeSeat)
+        STATE.activeSeat = nil
+        resetPush()
+    end
+
+    if seat then
+        if STATE.activeSeat ~= seat then
+            STATE.activeSeat = seat
+            resetPush() -- 換船/重新上船時重新取樣
+        end
+        -- 舊版真正的 VehicleSeat 才有 MaxSpeed；新版船座是 Part，沒有這個屬性
+        if STATE.enabled and seat:IsA("VehicleSeat") then
+            if STATE.seatOriginal[seat] == nil then
+                STATE.seatOriginal[seat] = seat.MaxSpeed
+            end
+            pcall(function()
+                seat.MaxSpeed = STATE.speed
+            end)
+        end
+    else
+        resetPush()
+    end
+
+    local now = os.clock()
+    if now >= STATE.nextStatusAt then
+        STATE.nextStatusAt = now + 0.2
+        updateStatusLabel(seat)
+    end
+end
+
+function STATE.Destroy()
+    if STATE.destroyed then
+        return
+    end
+    STATE.destroyed = true
+    STATE.enabled = false
+
+    for i = 1, #STATE.conns do
+        pcall(function()
+            STATE.conns[i]:Disconnect()
+        end)
+    end
+    STATE.conns = {}
+
+    if STATE.activeSeat then
+        restoreSeat(STATE.activeSeat)
+        STATE.activeSeat = nil
+    end
+    local seats = {}
+    for seat in pairs(STATE.seatOriginal) do
+        seats[#seats + 1] = seat
+    end
+    for _, seat in ipairs(seats) do
+        restoreSeat(seat)
+    end
+
+    resetPush()
+
+    if STATE.patched and STATE.patch then
+        pcall(function()
+            if STATE.patch.module.writeMotorPose == STATE.patch.wrapper then
+                STATE.patch.module.writeMotorPose = STATE.patch.original
+            end
+        end)
+        STATE.patched = false
+        STATE.patch = nil
+    end
+
+    if STATE.gui then
+        pcall(function()
+            STATE.gui:Destroy()
+        end)
+    end
+    STATE.gui = nil
+    STATE.ui = nil
+
+    if ENV.BoatSpeedStandalone == STATE then
+        ENV.BoatSpeedStandalone = nil
+    end
+    print("[船加速] 腳本已關閉，船速已還原")
+end
+
+-- 事件绑定
+addConn(ui.toggle.MouseButton1Click, function()
+    setEnabled(not STATE.enabled)
+end)
+
+addConn(ui.apply.MouseButton1Click, function()
+    if applySpeedInput(ui.speedBox.Text) then
+        ui.apply.Text = "已套用"
+        task.delay(0.8, function()
+            if STATE.destroyed then
+                return
+            end
+            pcall(function()
+                ui.apply.Text = "套用"
+            end)
+        end)
+    else
+        ui.speedBox.Text = tostring(STATE.speed)
+    end
+end)
+
+-- 輸入時即時生效（數值在合法範圍內才套用，不干擾輸入過程）
+addConn(ui.speedBox:GetPropertyChangedSignal("Text"), function()
+    local num = tonumber(tostring(ui.speedBox.Text or ""):match("-?%d+%.?%d*"))
+    if num and num >= MIN_SPEED and num <= MAX_SPEED and num ~= STATE.speed then
+        STATE.speed = num
+        if updateStatusLabel then
+            updateStatusLabel(getDriverSeat())
+        end
+    end
+end)
+
+addConn(ui.speedBox.FocusLost, function()
+    if not applySpeedInput(ui.speedBox.Text) then
+        ui.speedBox.Text = tostring(STATE.speed)
+    end
+end)
+
+-- 船高度：輸入時即時生效（範圍內才套用）
+addConn(ui.heightBox:GetPropertyChangedSignal("Text"), function()
+    local num = tonumber(tostring(ui.heightBox.Text or ""):match("-?%d+%.?%d*"))
+    if num and num >= MIN_HEIGHT and num <= MAX_HEIGHT and num ~= STATE.height then
+        STATE.height = num
+        if updateStatusLabel then
+            updateStatusLabel(getDriverSeat())
+        end
+    end
+end)
+
+addConn(ui.heightBox.FocusLost, function()
+    if not applyHeightInput(ui.heightBox.Text) then
+        ui.heightBox.Text = tostring(STATE.height)
+    end
+end)
+
+addConn(ui.heightToggle.MouseButton1Click, function()
+    setHeightEnabled(not STATE.heightEnabled)
+end)
+
+addConn(ui.close.MouseButton1Click, function()
+    STATE.Destroy()
+end)
+
+installBoatPatch()
+refreshToggleUI()
+refreshHeightUI()
+updateStatusLabel(getDriverSeat())
+
+local lastHeartbeatErr, lastHeartbeatErrAt = nil, 0
+addConn(RunService.Heartbeat, function(dt)
+    local ok, err = pcall(onHeartbeat, dt)
+    if not ok then
+        local now = os.clock()
+        if err ~= lastHeartbeatErr or now - lastHeartbeatErrAt > 5 then
+            lastHeartbeatErr, lastHeartbeatErrAt = err, now
+            warn("[船加速] heartbeat: " .. tostring(err))
+        end
+    end
+end)
+
+print("[船加速] 已載入：船速預設 180（50–500 studs/s）、船高度預設 100（30–500）")
