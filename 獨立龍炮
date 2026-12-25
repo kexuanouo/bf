@@ -515,6 +515,105 @@ local function fireShot(position, hitPart)
     return true
 end
 
+-- ============================================================================
+--  洞穴 Spawner 目標（workspace.Map.CaveExploration[*][*].Spawner）
+--  Spawner 內含 Metal / Wood / 身體（身體底下有 HealthBar）
+-- ============================================================================
+local function getCaveSpawners()
+    local result = {}
+    local map = Workspace:FindFirstChild("Map")
+    local ce = map and map:FindFirstChild("CaveExploration")
+    if not ce then
+        return result
+    end
+    local function scan(node, depth)
+        for _, c in ipairs(node:GetChildren()) do
+            if c.Name == "Spawner" then
+                table.insert(result, c)
+            elseif depth < 3 then
+                scan(c, depth + 1)
+            end
+        end
+    end
+    scan(ce, 0)
+    return result
+end
+
+local function getCaveSpawnerParts(spawner)
+    local parts = {}
+    local function add(p)
+        if p and p:IsA("BasePart") and not table.find(parts, p) then
+            table.insert(parts, p)
+        end
+    end
+    -- 身體優先（Part 或 Model）
+    local body = spawner:FindFirstChild("身體", true)
+    if body then
+        if body:IsA("BasePart") then
+            add(body)
+        else
+            add(body.PrimaryPart)
+            for _, d in ipairs(body:GetDescendants()) do
+                add(d)
+            end
+        end
+    end
+    -- 其他部件（Metal / Wood ...）
+    for _, d in ipairs(spawner:GetDescendants()) do
+        add(d)
+    end
+    return parts
+end
+
+local function isCaveSpawnerAlive(spawner)
+    if not spawner or not spawner:IsDescendantOf(Workspace) then
+        return false
+    end
+    local hp = spawner:FindFirstChild("Health", true)
+    if hp and hp:IsA("ValueBase") then
+        return hp.Value > 0
+    end
+    local ah = spawner:GetAttribute("Health")
+    if type(ah) == "number" then
+        return ah > 0
+    end
+    local hum = spawner:FindFirstChildOfClass("Humanoid")
+    if hum then
+        return hum.Health > 0
+    end
+    return #getCaveSpawnerParts(spawner) > 0
+end
+
+-- ============================================================================
+--  海盜船目標（workspace.Boats.PirateGrandBrigade / PirateBrigade ...）
+--  實測 PirateGrandBrigade：PrimaryPart=VehicleSeat、Engine(1.5×127.5×1.1)、
+--  Body(Model, 109 個船體 MeshPart)、Humanoid(IntValue 血量)、MaxHealth 屬性。
+--  本體/判定部件用 Engine（IrukaHub 的船隻目標也是 Engine），沒有的話退回
+--  VehicleSeat → PrimaryPart → 任何 BasePart。
+-- ============================================================================
+local function getBoatTargetPart(boat)
+    if not boat then return nil end
+    local engine = boat:FindFirstChild("Engine")
+    if engine and engine:IsA("BasePart") then
+        return engine
+    end
+    local seat = boat:FindFirstChild("VehicleSeat")
+    if seat and seat:IsA("BasePart") then
+        return seat
+    end
+    if boat.PrimaryPart and boat.PrimaryPart:IsA("BasePart") then
+        return boat.PrimaryPart
+    end
+    return boat:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function isNpcShip(boat)
+    if not boat or not boat:IsA("Model") then
+        return false
+    end
+    return boat:GetAttribute("NpcShip") ~= nil or boat:GetAttribute("ShipFate") == "Pirates"
+end
+
 local function resolveTargetPart(target)
     if not target or typeof(target) ~= "Instance" or not target:IsDescendantOf(Workspace) then
         return nil
@@ -526,6 +625,19 @@ local function resolveTargetPart(target)
         local parts = getSeaBeastHitParts(target)
         if parts[1] then
             return parts[1]
+        end
+    end
+    local spawner = (target.Name == "Spawner" and target) or target:FindFirstAncestor("Spawner")
+    if spawner then
+        local parts = getCaveSpawnerParts(spawner)
+        if parts[1] then
+            return parts[1]
+        end
+    end
+    if isNpcShip(target) then
+        local part = getBoatTargetPart(target)
+        if part then
+            return part
         end
     end
     return target:FindFirstChild("HumanoidRootPart")
@@ -557,6 +669,20 @@ local function collectGunHits(range, includeSeaBeastsAndBoats)
                         if allowed then
                             table.insert(candidates, { enemy, part, dist })
                         end
+                    end
+                end
+            end
+        end
+    end
+
+    if Settings.attackmobs then
+        -- 洞穴 Spawner：workspace.Map.CaveExploration[*][*].Spawner 及裡面所有部件
+        for _, spawner in ipairs(getCaveSpawners()) do
+            if isCaveSpawnerAlive(spawner) then
+                for _, part in ipairs(getCaveSpawnerParts(spawner)) do
+                    local dist = (playerPos - part.Position).Magnitude
+                    if dist <= maxRange then
+                        table.insert(candidates, { spawner, part, dist })
                     end
                 end
             end
@@ -599,13 +725,31 @@ local function collectGunHits(range, includeSeaBeastsAndBoats)
         if EnemiesFolder then
             for _, boat in ipairs(EnemiesFolder:GetChildren()) do
                 if boat:GetAttribute("IsBoat") then
-                    local part = boat:FindFirstChildOfClass("MeshPart")
-                        or boat:FindFirstChildWhichIsA("BasePart")
-                        or boat.PrimaryPart
+                    local part = getBoatTargetPart(boat)
                     if part then
                         local dist = (playerPos - part.Position).Magnitude
                         if dist <= maxRange and isTargetReady(boat) then
                             table.insert(candidates, { boat, part, dist })
+                        end
+                    end
+                end
+            end
+        end
+
+        -- workspace.Boats 裡的海盜船（PirateGrandBrigade / PirateBrigade ...）
+        local boatsFolder = Workspace:FindFirstChild("Boats")
+        if boatsFolder then
+            for _, boat in ipairs(boatsFolder:GetChildren()) do
+                if isNpcShip(boat) then
+                    local owner = boat:FindFirstChild("Owner")
+                    local hasOwner = owner ~= nil and owner.Value ~= nil
+                    if not hasOwner and isTargetReady(boat) then
+                        local part = getBoatTargetPart(boat)
+                        if part then
+                            local dist = (playerPos - part.Position).Magnitude
+                            if dist <= maxRange then
+                                table.insert(candidates, { boat, part, dist })
+                            end
                         end
                     end
                 end
@@ -1728,6 +1872,13 @@ env.DragonstormStandalone = {
     isSeaBeastModel = isSeaBeastModel,
     collectGunHits = collectGunHits,
     isTargetReady = isTargetReady,
+    -- 洞穴 Spawner 目標
+    getCaveSpawners = getCaveSpawners,
+    getCaveSpawnerParts = getCaveSpawnerParts,
+    isCaveSpawnerAlive = isCaveSpawnerAlive,
+    -- 海盜船目標
+    getBoatTargetPart = getBoatTargetPart,
+    isNpcShip = isNpcShip,
     Destroy = destroyFn,
 }
 
